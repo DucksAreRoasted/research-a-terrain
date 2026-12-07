@@ -1,0 +1,21 @@
+{"actual_spread": 0.03261050581932068, "gradient": 0.982421875, "horizon": 1, "predicted_spread": 0.03255685791373253, "prefix": 5, "ranking": 0.982421875, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.08832219988107681, "gradient": 0.962890625, "horizon": 4, "predicted_spread": 0.0877457857131958, "prefix": 5, "ranking": 0.966796875, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.15954624116420746, "gradient": 0.94140625, "horizon": 8, "predicted_spread": 0.1561615765094757, "prefix": 5, "ranking": 0.947265625, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.041943758726119995, "gradient": 0.98046875, "horizon": 1, "predicted_spread": 0.04176703840494156, "prefix": 20, "ranking": 0.984375, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.10429081320762634, "gradient": 0.984375, "horizon": 4, "predicted_spread": 0.10365566611289978, "prefix": 20, "ranking": 0.978515625, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.16526824235916138, "gradient": 0.974609375, "horizon": 8, "predicted_spread": 0.16441859304904938, "prefix": 20, "ranking": 0.9765625, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.03433104604482651, "gradient": 0.984375, "horizon": 1, "predicted_spread": 0.034042950719594955, "prefix": 40, "ranking": 0.986328125, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.07716149836778641, "gradient": 0.974609375, "horizon": 4, "predicted_spread": 0.07673671841621399, "prefix": 40, "ranking": 0.97265625, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.10558734089136124, "gradient": 0.9609375, "horizon": 8, "predicted_spread": 0.1053922176361084, "prefix": 40, "ranking": 0.962890625, "scale": 0.05, "speed": 0.0}
+{"actual_spread": 0.03402046859264374, "gradient": 0.978515625, "horizon": 1, "predicted_spread": 0.0336466059088707, "prefix": 5, "ranking": 0.98046875, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.07477086782455444, "gradient": 0.953125, "horizon": 4, "predicted_spread": 0.07366712391376495, "prefix": 5, "ranking": 0.9609375, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.1051095575094223, "gradient": 0.9609375, "horizon": 8, "predicted_spread": 0.10401289165019989, "prefix": 5, "ranking": 0.958984375, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.026832472532987595, "gradient": 0.986328125, "horizon": 1, "predicted_spread": 0.026651853695511818, "prefix": 20, "ranking": 0.986328125, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.06266161799430847, "gradient": 0.9765625, "horizon": 4, "predicted_spread": 0.06207237020134926, "prefix": 20, "ranking": 0.978515625, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.1036393940448761, "gradient": 0.970703125, "horizon": 8, "predicted_spread": 0.10213100910186768, "prefix": 20, "ranking": 0.982421875, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.04605656489729881, "gradient": 0.982421875, "horizon": 1, "predicted_spread": 0.04580552875995636, "prefix": 40, "ranking": 0.98046875, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.10798074305057526, "gradient": 0.966796875, "horizon": 4, "predicted_spread": 0.10868638008832932, "prefix": 40, "ranking": 0.958984375, "scale": 0.05, "speed": 0.2}
+{"actual_spread": 0.1447921097278595, "gradient": 0.935546875, "horizon": 8, "predicted_spread": 0.14222973585128784, "prefix": 40, "ranking": 0.93359375, "scale": 0.05, "speed": 0.2}
+{"directions": 4, "horizon": 1, "minimum": 0.6, "passed": true, "seed": 1903, "starts": 768, "updates": 1196}
+{"directions": 4, "horizon": 4, "minimum": 0.6, "passed": true, "seed": 1903, "starts": 768, "updates": 1196}
+{"directions": 4, "horizon": 8, "minimum": 0.6, "passed": true, "seed": 1903, "starts": 768, "updates": 1196}
