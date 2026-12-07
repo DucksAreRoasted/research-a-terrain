@@ -21,7 +21,7 @@ STEPS = 250
 
 
 @torch.no_grad()
-def evaluate(checkpoint):
+def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
     torch.manual_seed(checkpoint["config"]["seed"])
     initial = ColdActor().cuda()
     actors = [initial]
@@ -29,14 +29,21 @@ def evaluate(checkpoint):
         actor = ColdActor().cuda()
         actor.load_state_dict(weights)
         actors.append(actor)
+    probes = probes or {}
+    if set(probes).intersection(MODES):
+        raise ValueError("Probe names must be distinct from baseline modes")
+    if not 1 <= steps_limit <= 1000:
+        raise ValueError("Evaluation exceeds the physical episode limit")
+    modes = (*MODES, *probes)
+    actors.extend(factory(actors[1]) for factory in probes.values())
     size = REPEATS * len(SPEEDS)
-    e = FlatG1(len(MODES) * size, foot_sensors=True)
+    e = FlatG1(len(modes) * size, foot_sensors=True)
     geo = FlatGeometry(e.model, e.device)
-    rng = torch.Generator(device=e.device).manual_seed(2741)
+    rng = torch.Generator(device=e.device).manual_seed(seed)
     # Shared initial velocity perturbations. Row 0 is the exact default reset.
     disturbance = torch.randn(REPEATS, 2, device=e.device, generator=rng) * 0.01
     disturbance[0] = 0
-    e.qvel[:, :2] = disturbance.repeat(len(MODES) * len(SPEEDS), 1)
+    e.qvel[:, :2] = disturbance.repeat(len(modes) * len(SPEEDS), 1)
     command = e.qpos.new_zeros(size, 3)
     command[:, 0] = e.qpos.new_tensor(SPEEDS).repeat_interleave(REPEATS)
     hist = e.qpos.new_zeros(e.num_envs, HISTORY, FRAME)
@@ -46,17 +53,18 @@ def evaluate(checkpoint):
     feet = geo.feet(unpack(state))[0]
     alive = torch.ones_like(e.steps, dtype=torch.bool)
     sums = e.qpos.new_zeros(e.num_envs, 6)
+    terminal = e.qpos.new_zeros(e.num_envs, 3)
     # Change only the command while keeping the entire observation fixed.
     alternate = command.clone()
     alternate[:, 0] = SPEEDS[1] - command[:, 0]
     response = e.qpos.new_zeros(e.num_envs)
     torque = wp.to_torch(e.sim.wp_data.qfrc_actuator)[:, 6:]
-    for t in range(STEPS):
+    for t in range(steps_limit):
         hist = hist.roll(-1, 1)
         hist[:, -1] = proprioception(state, e.joints.default, prev)
         mask = (lag <= t).expand(size, -1)
         actions = [torch.zeros_like(prev[:size])]
-        for net, h in zip(actors, hist.chunk(len(MODES))[1:], strict=True):
+        for net, h in zip(actors, hist.chunk(len(modes))[1:], strict=True):
             actions.append(net.mean(h, mask, command).tanh())
             other = net.mean(h, mask, alternate).tanh()
             idx = len(actions) - 1
@@ -65,7 +73,7 @@ def evaluate(checkpoint):
         state, prev, fall, _ = e.step(torch.cat(actions))
         s = unpack(state)
         vel = mv(heading(s[1]).mT, s[3])[:, :2]
-        err = (vel - command[:, :2].repeat(len(MODES), 1)).norm(dim=1)
+        err = (vel - command[:, :2].repeat(len(modes), 1)).norm(dim=1)
         current = geo.feet(s)[0]
         contact = e.loads[:, -1] > 35
         slip = (current - feet)[:, :, :2].norm(dim=-1) / CONTROL_DT
@@ -85,22 +93,31 @@ def evaluate(checkpoint):
             * alive[:, None]
         )
         feet = current
+        # Keep only the first falling control frame, even as other worlds continue.
+        first = alive & fall
+        posture = torch.stack((state[:, 2], -s[1][:, 2, 0], vel[:, 0]), 1)
+        terminal = torch.where(first[:, None], posture, terminal)
         alive &= ~fall
         if not alive.any():
             break
     if not torch.isfinite(sums).all():
         raise FloatingPointError("Nonfinite physical evaluation")
-    for i, name in enumerate(MODES):
+    for i, name in enumerate(modes):
         for j, speed in enumerate(SPEEDS):
             start = i * size + j * REPEATS
             ids = slice(start, start + REPEATS)
             steps, err, vx, slip, count, power = sums[ids].sum(0).tolist()
+            falls = (~alive[ids]).sum().item()
+            z, pitch_sin, end_vx = (terminal[ids].sum(0) / max(1, falls)).tolist()
             yield {
                 "iteration": checkpoint["iteration"],
                 "mode": name,
                 "speed": speed,
                 "episodes": REPEATS,
-                "falls": (~alive[ids]).sum().item(),
+                "falls": falls,
+                "fall_height_m": z if falls else None,
+                "fall_pitch_sin": pitch_sin if falls else None,
+                "fall_vx": end_vx if falls else None,
                 "duration_s": steps * CONTROL_DT / REPEATS,
                 "velocity_error": err / steps,
                 "vx": vx / steps,
@@ -110,23 +127,35 @@ def evaluate(checkpoint):
             }
 
 
+def flat_gate(rows):
+    """Require tracking to beat every constant planar velocity on the two commands."""
+    results = {(row["mode"], row["speed"]): row for row in rows}
+    stop, go = SPEEDS
+    standing, forward = (results["ema", speed] for speed in SPEEDS)
+    # Triangle inequality: a command-independent constant velocity incurs
+    # at least the command gap in summed Euclidean tracking error.
+    return (
+        max(standing["falls"], forward["falls"]) <= 1
+        and forward["vx"] > max(0, standing["vx"])
+        and standing["velocity_error"] + forward["velocity_error"] < go - stop
+        and forward["velocity_error"]
+        < min(results[mode, go]["velocity_error"] for mode in ("zero", "initial"))
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path)
+    p.add_argument("--steps", type=int, default=STEPS)
+    p.add_argument("--seed", type=int, default=2741)
     args = p.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    rows = list(evaluate(checkpoint))
+    if not STEPS <= args.steps <= 1000:
+        p.error("Gate evaluation requires 250–1000 control steps")
+    rows = list(evaluate(checkpoint, seed=args.seed, steps_limit=args.steps))
     for row in rows:
-        print(json.dumps(row, allow_nan=False))
-    # Development gate for expansion beyond flat standing and straight commands.
-    forward = rows[-1]
-    passed = (
-        all(x["falls"] <= 1 for x in rows[-2:])
-        and forward["vx"] > 0
-        and forward["velocity_error"]
-        < min(rows[1]["velocity_error"], rows[3]["velocity_error"])
-    )
-    print(json.dumps({"flat_gate": passed}))
+        print(json.dumps(dict(row, steps=args.steps, seed=args.seed), allow_nan=False))
+    print(json.dumps({"flat_gate": flat_gate(rows)}))
 
 
 if __name__ == "__main__":
