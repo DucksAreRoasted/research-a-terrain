@@ -157,6 +157,7 @@ class Policy:
         self.mirror = Mirror(joints)
         self.joints = joints
         self.updates = 0
+        self.bootstrap = 0.0
 
     def update(self, model, geo, b, command):
         for opt in self.actor_opts:
@@ -170,7 +171,7 @@ class Policy:
             self.mirror,
             b,
             command,
-            min(1.0, self.updates / 100),
+            min(self.bootstrap, self.updates / 100),
         )
         if not torch.isfinite(loss) or not torch.isfinite(y).all():
             raise FloatingPointError("Invalid imagined return")
@@ -212,6 +213,7 @@ class Policy:
 
     def state_dict(self):
         return {
+            "bootstrap": self.bootstrap,
             "ema": self.ema.state_dict(),
             "critic": self.critic.state_dict(),
             "opts": [o.state_dict() for o in (*self.actor_opts, *self.critic_opts)],
@@ -224,3 +226,60 @@ class Policy:
         for o, st in zip((*self.actor_opts, *self.critic_opts), s["opts"], strict=True):
             o.load_state_dict(st)
         self.updates = s["updates"]
+        self.bootstrap = s.get("bootstrap", 0.0)
+
+
+@torch.no_grad()
+def check_value(critic, replay, seed):
+    """Compare V to discounted realized rewards up to a recorded fall.
+
+    Exclude incomplete and timeout-censored traces. These future outcomes
+    are for aggregate monitoring only and never enter an actor observation.
+    """
+    rng = torch.Generator(device=replay.device).manual_seed(seed)
+    b = replay.sample(2048, generator=rng, starts_only=True)
+    t = b["start"][:, None] + torch.arange(
+        min(replay.count, replay.capacity), device=replay.device
+    )
+    slot = t % replay.capacity
+    env = b["env"][:, None]
+    data = replay.data
+    valid = t < replay.count
+    fall = data["fallen"][slot, env] & valid
+    ended = fall | data["timeout"][slot, env]
+    before = (ended.long().cumsum(1) - ended.long()) == 0
+    complete = (before & fall).any(1)
+    count = complete.sum().item()
+    if count < 64:
+        return {"value_samples": count, "bootstrap": 0.0}
+    cmd = data["command"][slot, env]
+    inputs = torch.cat(
+        (b["history"].flatten(1), b["history_mask"].float(), cmd[:, 0]), 1
+    )
+    v = critic(inputs).flatten()[complete]
+    s = unpack(data["next_state"][slot, env].flatten(0, 1))
+    smooth = (
+        ((data["target"][slot, env] - data["previous"][slot, env]) / 0.25)
+        .square()
+        .mean(-1)
+    )
+    physical = (
+        reward(s, cmd.flatten(0, 1)).reshape_as(smooth)
+        - 0.1 * smooth
+        - 2 * fall.float()
+    )
+    discount = 0.99 ** torch.arange(t.shape[1], device=t.device)
+    actual = (physical * before * valid * discount).sum(1)[complete]
+    mae = (v - actual).abs().mean()
+    center = v - v.mean()
+    truth = actual - actual.mean()
+    corr = (center @ truth) / (center.norm() * truth.norm()).clamp_min(1e-8)
+    trusted = (corr >= 0.5) & (mae <= 0.5 * actual.abs().mean())
+    return {
+        "value_samples": count,
+        "value_corr": corr.item(),
+        "value_mae": mae.item(),
+        "physical_return": actual.mean().item(),
+        "predicted_value": v.mean().item(),
+        "bootstrap": float(trusted.item()),
+    }

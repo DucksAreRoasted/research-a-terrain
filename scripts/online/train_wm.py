@@ -21,7 +21,7 @@ from research_a.online.dynamics import (
     update,
 )
 from research_a.online.env import FlatG1
-from research_a.online.policy import Policy
+from research_a.online.policy import Policy, check_value
 from research_a.paths import RESULTS
 
 
@@ -247,6 +247,13 @@ def main():
                 "falls": stats[0].item(),
             }
             if active:
+                if (iteration - 1) % 25 == 0:
+                    monitor = check_value(
+                        policy.critic, c.replay, args.seed + iteration
+                    )
+                    policy.bootstrap = monitor["bootstrap"]
+                    row.update(monitor)
+                row["bootstrap"] = policy.bootstrap
                 starts = c.replay.sample(batch, generator=rng, starts_only=True)
                 command = c.command[starts["env"]]
                 row.update(policy.update(model, geo, starts, command))
