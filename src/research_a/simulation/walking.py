@@ -4,7 +4,6 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
-import onnxruntime as ort
 
 from research_a.robots.g1 import FEET_NAMES
 from research_a.simulation.sensors import EDGE, STEP_HEIGHT
@@ -49,6 +48,9 @@ def walking_scene(playground, mesh_dir=None, *, step_features=False, course=None
 
 class WalkController:
     def __init__(self, path, neutral, speed):
+        # The online dynamics code also imports walking_scene, without the legacy policy.
+        import onnxruntime as ort
+
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         self.policy = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])

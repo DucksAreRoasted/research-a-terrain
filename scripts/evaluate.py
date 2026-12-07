@@ -30,6 +30,7 @@ def main():
         "research_a.replay.snapshots",
         "experiments.query.verify",
         "experiments.replay.verify_buffer",
+        "experiments.replay.audit_fpm",
         "experiments.world_model.verify_world_model",
     ):
         subprocess.run(
