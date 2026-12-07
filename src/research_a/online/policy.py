@@ -209,7 +209,7 @@ class Policy:
         )
         data = x.flatten(0, 1)
         labels = y.flatten()
-        # Use only completed physical returns as an auxiliary critic target.
+        # Anchor the value scale with observed outcomes when available.
         # One eighth of worlds are reserved for monitoring this calibration.
         real_x, real_y = physical_targets(replay, b, calibration=True)
         use_real = len(real_y) >= 64
@@ -220,7 +220,7 @@ class Policy:
             value_loss = F.smooth_l1_loss(self.critic(data[ids]).flatten(), labels[ids])
             if use_real:
                 observed = self.critic(real_x[i::4]).flatten()
-                value_loss = 0.5 * value_loss + 0.5 * F.smooth_l1_loss(
+                value_loss = 0.1 * value_loss + 0.9 * F.smooth_l1_loss(
                     observed, real_y[i::4]
                 )
             if not torch.isfinite(value_loss):
@@ -243,6 +243,7 @@ class Policy:
         return {
             "actor_loss": loss.item(),
             "terminal_grad_scale": scale,
+            "physical_weight": 0.9 if use_real else 0.0,
             "physical_labels": len(real_y) if use_real else 0,
             "critic_loss": torch.stack(losses).mean().item(),
             "actor_grad": norm.item(),
