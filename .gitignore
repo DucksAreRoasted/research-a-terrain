@@ -10,4 +10,8 @@ results/
 *.key
 *.log
 *.mp4
-validation/stone_footholds/*.csv
+
+*.egg-info/
+build/
+dist/
+checkpoints/
