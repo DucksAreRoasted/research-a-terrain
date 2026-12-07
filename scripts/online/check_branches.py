@@ -1,0 +1,161 @@
+"""Development gate for short, paired action perturbations on the flat G1."""
+
+import argparse
+import json
+from pathlib import Path
+
+import torch
+
+from research_a.models.rollout import advance, heading, mv, unpack
+from research_a.online.collector import ColdActor, proprioception
+from research_a.online.dynamics import FlatGeometry, new_model
+from research_a.online.env import FlatG1
+from research_a.online.replay import FRAME, HISTORY
+
+# A pass only opens development at that horizon, under this perturbation scale.
+MIN_AGREEMENT = 0.60
+STARTS = 128
+DIRECTIONS = 4
+BRANCHES = 1 + 2 * DIRECTIONS
+
+
+def reward(state, command):
+    _, r, _, v, w, _ = state
+    planar = mv(heading(r).mT, v)[:, :2]
+    track = torch.exp(-((planar - command[:, :2]) / 0.3).square().sum(-1))
+    yaw = torch.exp(-((mv(r, w)[:, 2] - command[:, 2]) / 0.5).square())
+    upright = torch.exp(-8 * (1 - r[:, 2, 2]))
+    return track + 0.25 * yaw + 0.5 * upright
+
+
+def run(model, actor, env, geo, prefix, speed, scale):
+    env.reset()
+    n = env.num_envs
+    command = env.qpos.new_zeros(n, 3)
+    command[:, 0] = speed
+    hist = env.qpos.new_zeros(n, HISTORY, FRAME)
+    lag = torch.arange(HISTORY - 1, -1, -1, device=env.device)
+    initial = env.state()
+    previous = env.joints.from_controls(env.ctrl)
+
+    def nominal():
+        hist[:, :-1] = hist[:, 1:].clone()
+        hist[:, -1] = proprioception(initial, env.joints.default, previous)
+        noise = torch.randn(STARTS, 29, device=env.device)
+        u = actor(
+            hist[::BRANCHES],
+            env.steps[::BRANCHES, None] >= lag,
+            command[::BRANCHES],
+            noise,
+        )
+        return u.repeat_interleave(BRANCHES, 0)
+
+    for _ in range(prefix):
+        initial, previous, fall, _ = env.step(nominal())
+        if fall.any():
+            raise RuntimeError("Premature fall in the common prefix")
+    for v in (initial, previous):
+        torch.testing.assert_close(
+            v, v[::BRANCHES].repeat_interleave(BRANCHES, 0), atol=1e-5, rtol=1e-5
+        )
+    state = unpack(initial)
+    truth = initial.new_zeros(n)
+    forecast = initial.new_zeros(n)
+    previous_model = previous
+    actions = []
+    results = []
+    for t in range(8):
+        base = nominal()
+        direction = torch.randn(STARTS, DIRECTIONS, 29, device=env.device) * scale
+        offsets = torch.cat(
+            [torch.zeros_like(direction[:, :1]), direction, -direction], 1
+        )
+        initial, previous, fall, _ = env.step(base + offsets.flatten(0, 1))
+        if fall.any():
+            raise RuntimeError("Branch reached a terminal state")
+        truth += reward(unpack(initial), command)
+        target = previous.detach().requires_grad_()
+        actions.append(target)
+        features = geo.features(state, target, previous_model)
+        state = advance(state, model(features)[:, :70])
+        previous_model = target
+        forecast = forecast + reward(state, command)
+        if t + 1 not in (1, 4, 8):
+            continue
+
+        def diff(x):
+            x = x.unflatten(0, (STARTS, BRANCHES))
+            return x[:, 1 : 1 + DIRECTIONS] - x[:, 1 + DIRECTIONS :]
+
+        grads = torch.autograd.grad(
+            forecast[::BRANCHES].sum(), actions, retain_graph=True
+        )
+        linear = sum(
+            (g[::BRANCHES, None] * diff(a)).sum(-1)
+            for g, a in zip(grads, actions, strict=True)
+        )
+        real = diff(truth)
+        predicted = diff(forecast)
+        if not torch.isfinite(torch.stack((linear, real, predicted))).all():
+            raise FloatingPointError("Nonfinite branch outcome")
+
+        def agreement(x):
+            return (0.5 + 0.5 * (x * real).sign().mean()).item()
+
+        results.append(
+            {
+                "prefix": prefix,
+                "speed": speed,
+                "horizon": t + 1,
+                "scale": scale,
+                "ranking": agreement(predicted),
+                "gradient": agreement(linear),
+                "actual_spread": real.abs().mean().item(),
+                "predicted_spread": predicted.abs().mean().item(),
+            }
+        )
+    return results
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("checkpoint", type=Path)
+    p.add_argument("--seed", type=int, default=1903)
+    p.add_argument("--scale", type=float, default=0.05)
+    args = p.parse_args()
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    torch.manual_seed(args.seed)
+    env = FlatG1(STARTS * BRANCHES)
+    model = new_model(env.device).requires_grad_(False)
+    actor = ColdActor().to(env.device).requires_grad_(False)
+    model.load_state_dict(checkpoint["model"])
+    actor.load_state_dict(checkpoint["actor"])
+    geo = FlatGeometry(env.model, env.device)
+    rows = []
+    for speed in (0.0, 0.2):
+        for prefix in (5, 20, 40):
+            rows.extend(run(model, actor, env, geo, prefix, speed, args.scale))
+    for row in rows:
+        print(json.dumps(row))
+    for h in (1, 4, 8):
+        subset = [r for r in rows if r["horizon"] == h]
+        print(
+            json.dumps(
+                {
+                    "horizon": h,
+                    "seed": args.seed,
+                    "starts": STARTS * len(subset),
+                    "directions": DIRECTIONS,
+                    "updates": checkpoint["updates"],
+                    "minimum": MIN_AGREEMENT,
+                    "passed": all(
+                        min(r["ranking"], r["gradient"]) >= MIN_AGREEMENT
+                        for r in subset
+                    ),
+                }
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()
