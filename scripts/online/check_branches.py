@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import torch
+import warp as wp
 
 from research_a.models.rollout import advance, heading, mv, unpack
 from research_a.online.collector import ColdActor, proprioception
@@ -54,10 +55,10 @@ def run(model, actor, env, geo, prefix, speed, scale):
         initial, previous, fall, _ = env.step(nominal())
         if fall.any():
             raise RuntimeError("Premature fall in the common prefix")
-    for v in (initial, previous):
-        torch.testing.assert_close(
-            v, v[::BRANCHES].repeat_interleave(BRANCHES, 0), atol=1e-5, rtol=1e-5
-        )
+    # Copy the nominal solver state too. Parallel contacts can diverge in the prefix.
+    for v in (env.qpos, env.qvel, wp.to_torch(env.sim.wp_data.qacc_warmstart)):
+        v.copy_(v[::BRANCHES].repeat_interleave(BRANCHES, 0))
+    initial = env.state()
     state = unpack(initial)
     truth = initial.new_zeros(n)
     forecast = initial.new_zeros(n)
@@ -99,8 +100,8 @@ def run(model, actor, env, geo, prefix, speed, scale):
         if not torch.isfinite(torch.stack((linear, real, predicted))).all():
             raise FloatingPointError("Nonfinite branch outcome")
 
-        def agreement(x):
-            return (0.5 + 0.5 * (x * real).sign().mean()).item()
+        def agreement(x, reference):
+            return (0.5 + 0.5 * (x * reference).sign().mean()).item()
 
         results.append(
             {
@@ -108,8 +109,8 @@ def run(model, actor, env, geo, prefix, speed, scale):
                 "speed": speed,
                 "horizon": t + 1,
                 "scale": scale,
-                "ranking": agreement(predicted),
-                "gradient": agreement(linear),
+                "ranking": agreement(predicted, real),
+                "gradient": agreement(linear, real),
                 "actual_spread": real.abs().mean().item(),
                 "predicted_spread": predicted.abs().mean().item(),
             }

@@ -97,7 +97,10 @@ def save(path, config, iteration, c, model, opts, rng, updates, stats):
         "sim": sim_tensors(c),
         "count": r.count,
         "generation": r.generation,
-        "replay": {k: v[:length] for k, v in r.data.items()},
+        "replay": {
+            k: v[:length].clone() if length < r.capacity else v
+            for k, v in r.data.items()
+        },
         "action_rng": c.generator.get_state(),
         "sample_rng": rng.get_state(),
         "cpu_rng": torch.get_rng_state(),
