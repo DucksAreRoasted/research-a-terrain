@@ -21,6 +21,7 @@ from research_a.online.dynamics import (
     update,
 )
 from research_a.online.env import FlatG1
+from research_a.online.policy import Policy
 from research_a.paths import RESULTS
 
 
@@ -83,7 +84,7 @@ def sim_tensors(c):
     }
 
 
-def save(path, config, iteration, c, model, opts, rng, updates, stats):
+def save(path, config, iteration, c, model, opts, rng, updates, stats, policy, valid):
     r = c.replay
     length = min(r.count, r.capacity)
     snapshot = {
@@ -91,6 +92,8 @@ def save(path, config, iteration, c, model, opts, rng, updates, stats):
         "iteration": iteration,
         "updates": updates,
         "stats": stats,
+        "policy": policy.state_dict() if policy else None,
+        "validation": valid,
         "model": model.state_dict(),
         "actor": c.actor.state_dict(),
         "optimizers": [o.state_dict() for o in opts],
@@ -111,10 +114,16 @@ def save(path, config, iteration, c, model, opts, rng, updates, stats):
     tmp.replace(path)
 
 
-def restore(path, config, c, model, opts, rng):
+def restore(path, config, c, model, opts, rng, policy, valid):
     s = torch.load(path, map_location="cpu", weights_only=True)
     if s["config"] != config:
         raise ValueError("Checkpoint configuration mismatch")
+    if s.get("policy") and not policy:
+        raise ValueError("Use --policy for a joint checkpoint")
+    if s.get("policy"):
+        policy.load_state_dict(s["policy"])
+    if "validation" in s:
+        valid.update({k: v.to(c.env.device) for k, v in s["validation"].items()})
     model.load_state_dict(s["model"])
     c.actor.load_state_dict(s["actor"])
     for o, state in zip(opts, s["optimizers"], strict=True):
@@ -143,6 +152,11 @@ def main():
     p.add_argument("--seed", type=int, default=108)
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--resume", type=Path)
+    p.add_argument(
+        "--policy",
+        action="store_true",
+        help="Enable 8-step flat policy updates after 300 warm-up rounds",
+    )
     p.add_argument("--save-every", type=int, default=100)
     args = p.parse_args()
     if args.rounds < 2 or args.save_every < 1:
@@ -174,8 +188,11 @@ def main():
     rng = torch.Generator(device=env.device).manual_seed(args.seed + 2)
     iteration = updates = 0
     stats = env.steps.new_zeros(4)
+    policy = Policy(actor, env.joints) if args.policy else None
     if args.resume:
-        iteration, updates, stats = restore(args.resume, config, c, model, opts, rng)
+        iteration, updates, stats = restore(
+            args.resume, config, c, model, opts, rng, policy, valid
+        )
         if iteration >= args.rounds:
             p.error("Target must be later than the checkpoint")
     else:
@@ -205,7 +222,10 @@ def main():
         torch.cuda.reset_peak_memory_stats()
         begin = time.monotonic()
         while iteration < args.rounds:
-            stats += c.collect()
+            active = policy is not None and iteration >= 300
+            if active:
+                c.command[1::2, 0] = 0.2
+            stats += c.collect(policy_version=policy.updates if active else 0)
             iteration += 1
             values = []
             for _ in range(4):
@@ -226,6 +246,13 @@ def main():
                 "transitions": c.replay.count * n,
                 "falls": stats[0].item(),
             }
+            if active:
+                starts = c.replay.sample(batch, generator=rng)
+                command = c.command[starts["env"]]
+                row.update(policy.update(model, geo, starts, command))
+                row.update(
+                    actor_updates=policy.updates, critic_updates=4 * policy.updates
+                )
             if values:
                 row.update(
                     zip(
@@ -253,6 +280,8 @@ def main():
                     rng,
                     updates,
                     stats,
+                    policy,
+                    valid,
                 )
                 writer.flush()
 

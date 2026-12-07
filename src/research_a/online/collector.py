@@ -45,9 +45,12 @@ class ColdActor(nn.Module):
             nn.Linear(128, 29),
         )
 
-    def forward(self, history, mask, command, epsilon):
+    def mean(self, history, mask, command):
         x = torch.cat((history.flatten(1), mask.to(history.dtype), command), 1)
-        return torch.tanh(self.net(x) + 0.08 * epsilon)
+        return self.net(x)
+
+    def forward(self, history, mask, command, epsilon):
+        return torch.tanh(self.mean(history, mask, command) + 0.08 * epsilon)
 
 
 class Collector:

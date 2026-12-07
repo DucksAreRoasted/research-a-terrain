@@ -7,10 +7,11 @@ from pathlib import Path
 import torch
 import warp as wp
 
-from research_a.models.rollout import advance, heading, mv, unpack
+from research_a.models.rollout import advance, unpack
 from research_a.online.collector import ColdActor, proprioception
 from research_a.online.dynamics import FlatGeometry, new_model
 from research_a.online.env import FlatG1
+from research_a.online.policy import reward
 from research_a.online.replay import FRAME, HISTORY
 
 # A pass only opens development at that horizon, under this perturbation scale.
@@ -18,15 +19,6 @@ MIN_AGREEMENT = 0.60
 STARTS = 128
 DIRECTIONS = 4
 BRANCHES = 1 + 2 * DIRECTIONS
-
-
-def reward(state, command):
-    _, r, _, v, w, _ = state
-    planar = mv(heading(r).mT, v)[:, :2]
-    track = torch.exp(-((planar - command[:, :2]) / 0.3).square().sum(-1))
-    yaw = torch.exp(-((mv(r, w)[:, 2] - command[:, 2]) / 0.5).square())
-    upright = torch.exp(-8 * (1 - r[:, 2, 2]))
-    return track + 0.25 * yaw + 0.5 * upright
 
 
 def run(model, actor, env, geo, prefix, speed, scale):

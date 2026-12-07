@@ -1,0 +1,226 @@
+"""Differentiable flat-ground actor and independent critic updates."""
+
+import copy
+import math
+from contextlib import contextmanager
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from research_a.models.rollout import advance, heading, mv, unpack
+from research_a.online.dynamics import optimizers
+from research_a.online.replay import FRAME, HISTORY, HORIZON
+
+
+def reward(state, command):
+    _, r, _, v, w, _ = state
+    planar = mv(heading(r).mT, v)[:, :2]
+    track = torch.exp(-((planar - command[:, :2]) / 0.3).square().sum(-1))
+    yaw = torch.exp(-((mv(r, w)[:, 2] - command[:, 2]) / 0.5).square())
+    upright = torch.exp(-8 * (1 - r[:, 2, 2]))
+    return track + 0.25 * yaw + 0.5 * upright
+
+
+@contextmanager
+def frozen(module):
+    flags = [p.requires_grad for p in module.parameters()]
+    module.requires_grad_(False)
+    try:
+        yield
+    finally:
+        for p, flag in zip(module.parameters(), flags, strict=True):
+            p.requires_grad_(flag)
+
+
+class Mirror:
+    def __init__(self, joints):
+        names = joints.names
+        opposite = [
+            n.replace("left_", "right_")
+            if n.startswith("left_")
+            else n.replace("right_", "left_")
+            for n in names
+        ]
+        self.indices = torch.tensor(
+            [names.index(name) for name in opposite], device=joints.default.device
+        )
+        self.sign = joints.default.new_tensor(
+            [-1 if "roll" in name or "yaw" in name else 1 for name in names]
+        )
+        self.body = joints.default.new_tensor([1, -1, 1, 1, -1, 1, -1, 1, -1])
+        self.command = joints.default.new_tensor([1, -1, -1])
+
+    def action(self, x):
+        return x.index_select(-1, self.indices) * self.sign
+
+    def observations(self, h):
+        angles = self.action(h[..., 9:].unflatten(-1, (3, 29))).flatten(-2)
+        return torch.cat((h[..., :9] * self.body, angles), -1)
+
+
+def frame(state, default, target):
+    _, r, q, v, w, dq = state
+    return torch.cat((-r[:, 2, :], mv(r.mT, v), w, q - default, dq, target), 1)
+
+
+def flat_returns(rewards, survival, values):
+    g = values[-1]
+    returns = []
+    for r, alive in zip(reversed(rewards), reversed(survival), strict=True):
+        g = r + 0.99 * alive * g
+        returns.append(g)
+    lam = values[-1].detach()
+    targets = []
+    for r, alive, v in zip(
+        reversed(rewards), reversed(survival), reversed(values[1:]), strict=True
+    ):
+        lam = r.detach() + 0.99 * alive.detach() * (0.05 * v.detach() + 0.95 * lam)
+        targets.append(lam)
+    return returns[-1], torch.stack(targets[::-1])
+
+
+def imagine(actor, critic, model, geo, joints, mirror, b, command, bootstrap):
+    state = unpack(b["state"][:, 0])
+    prev = b["previous"][:, 0]
+    history, mask = b["history"], b["history_mask"]
+    rewards, alive, inputs, logps, mirrors = [], [], [], [], []
+    with frozen(model), frozen(critic):
+        for _ in range(HORIZON):
+            inputs.append(torch.cat((history.flatten(1), mask.float(), command), 1))
+            mean = actor.mean(history, mask, command)
+            z = mean + 0.08 * torch.randn_like(mean)
+            a = z.tanh()
+            # Score-function term treats the sampled action and its conditioning state as fixed.
+            center = actor.mean(history.detach(), mask, command)
+            fixed = z.detach()
+            jac = 2 * (math.log(2) - fixed - F.softplus(-2 * fixed))
+            logps.append(
+                (
+                    -0.5 * ((fixed - center) / 0.08).square()
+                    - math.log(0.08 * math.sqrt(2 * math.pi))
+                    - jac
+                ).sum(1)
+            )
+            reflected = actor.mean(
+                mirror.observations(history.detach()), mask, command * mirror.command
+            )
+            mirrors.append(
+                (reflected.tanh() - mirror.action(center.tanh())).square().mean(1)
+            )
+            target = joints.targets(a)
+            out = model(geo.features(state, target, prev))
+            state = advance(state, out[:, :70])
+            p, r = state[:2]
+            live = torch.sigmoid((p[:, 2] - 0.5) * 60) * torch.sigmoid(
+                (r[:, 2, 2] - 0.65) * 40
+            )
+            alive.append(live)
+            smooth = ((target - prev) / 0.25).square().mean(1)
+            rewards.append(reward(state, command) - 0.1 * smooth - 2 * (1 - live))
+            history = torch.cat(
+                (history[:, 1:], frame(state, joints.default, target)[:, None]), 1
+            )
+            mask = torch.cat((mask[:, 1:], torch.ones_like(mask[:, :1])), 1)
+            prev = target
+        inputs.append(torch.cat((history.flatten(1), mask.float(), command), 1))
+        x = torch.stack(inputs)
+        values = critic(x).squeeze(-1)
+        values = values.detach() + bootstrap * (values - values.detach())
+        g, targets = flat_returns(rewards, alive, values)
+        advantage = targets - values[:-1].detach()
+        adv = (advantage - advantage.mean()) / advantage.std(correction=0).clamp_min(
+            1e-5
+        )
+        weights = torch.cat(
+            (torch.ones_like(adv[:1]), torch.stack(alive[:-1]).detach())
+        ).cumprod(0)
+        lr_loss = -(weights * adv * torch.stack(logps)).mean()
+        symmetry = (weights * torch.stack(mirrors)).mean()
+        loss = -g.mean() + 0.1 * lr_loss + 2 * symmetry
+        return loss, x[:-1].detach(), targets, g.detach().mean(), symmetry.detach()
+
+
+class Policy:
+    def __init__(self, actor, joints):
+        self.actor = actor.requires_grad_(True)
+        self.ema = copy.deepcopy(actor).requires_grad_(False)
+        self.critic = nn.Sequential(
+            nn.Linear((FRAME + 1) * HISTORY + 3, 512),
+            nn.ELU(),
+            nn.Linear(512, 256),
+            nn.ELU(),
+            nn.Linear(256, 1),
+        ).to(joints.default.device)
+        self.actor_opts = optimizers(actor)
+        self.critic_opts = optimizers(self.critic)
+        self.mirror = Mirror(joints)
+        self.joints = joints
+        self.updates = 0
+
+    def update(self, model, geo, b, command):
+        for opt in self.actor_opts:
+            opt.zero_grad(set_to_none=True)
+        loss, x, y, g, symmetry = imagine(
+            self.actor,
+            self.critic,
+            model,
+            geo,
+            self.joints,
+            self.mirror,
+            b,
+            command,
+            min(1.0, self.updates / 100),
+        )
+        if not torch.isfinite(loss) or not torch.isfinite(y).all():
+            raise FloatingPointError("Invalid imagined return")
+        loss.backward()
+        norm = nn.utils.clip_grad_norm_(
+            self.actor.parameters(), 1.0, error_if_nonfinite=True
+        )
+        data = x.flatten(0, 1)
+        labels = y.flatten()
+        losses = []
+        for ids in torch.randperm(len(labels), device=x.device).chunk(4):
+            for opt in self.critic_opts:
+                opt.zero_grad(set_to_none=True)
+            value_loss = F.smooth_l1_loss(self.critic(data[ids]).flatten(), labels[ids])
+            if not torch.isfinite(value_loss):
+                raise FloatingPointError("Invalid critic loss")
+            value_loss.backward()
+            nn.utils.clip_grad_norm_(
+                self.critic.parameters(), 1.0, error_if_nonfinite=True
+            )
+            for opt in self.critic_opts:
+                opt.step()
+            losses.append(value_loss.detach())
+        for opt in self.actor_opts:
+            opt.step()
+        with torch.no_grad():
+            for avg, p in zip(
+                self.ema.parameters(), self.actor.parameters(), strict=True
+            ):
+                avg.lerp_(p, 0.005)
+        self.updates += 1
+        return {
+            "actor_loss": loss.item(),
+            "critic_loss": torch.stack(losses).mean().item(),
+            "actor_grad": norm.item(),
+            "imagined_return": g.item(),
+            "mirror_loss": symmetry.item(),
+        }
+
+    def state_dict(self):
+        return {
+            "ema": self.ema.state_dict(),
+            "critic": self.critic.state_dict(),
+            "opts": [o.state_dict() for o in (*self.actor_opts, *self.critic_opts)],
+            "updates": self.updates,
+        }
+
+    def load_state_dict(self, s):
+        self.ema.load_state_dict(s["ema"])
+        self.critic.load_state_dict(s["critic"])
+        for o, st in zip((*self.actor_opts, *self.critic_opts), s["opts"], strict=True):
+            o.load_state_dict(st)
+        self.updates = s["updates"]
