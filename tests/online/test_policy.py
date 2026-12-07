@@ -12,7 +12,15 @@ if find_spec("mjlab") and find_spec("torch"):
     from research_a.online.collector import ColdActor, proprioception
     from research_a.online.dynamics import FlatGeometry
     from research_a.online.env import flat_model
-    from research_a.online.policy import Policy, flat_returns, frame, imagine
+    from research_a.online.policy import (
+        Policy,
+        flat_returns,
+        frame,
+        guarded_backward,
+        imagine,
+        physical_targets,
+    )
+    from research_a.online.replay import OnlineReplay
 
 
 @unittest.skipUnless(find_spec("mjlab") and find_spec("torch"), "Requires mjlab")
@@ -51,6 +59,41 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(values.grad[-1, 0], 0)
         self.assertGreater(values.grad[-1, 1], 0)
 
+    def test_opposing_terminal_gradient(self):
+        for enable, expected in [(0.0, 1.0), (1.0, 0.5)]:
+            p = torch.tensor(2.0, requires_grad=True)
+            tail = -10 * (p - p.detach())
+            scale = guarded_backward(p + enable * tail, tail, [p], enable)
+            self.assertAlmostEqual(p.grad.item(), expected)
+            self.assertAlmostEqual(scale, 0.05 * enable)
+
+    def test_calibration_split_and_censoring(self):
+        pool = OnlineReplay(5, "cpu", capacity=12)
+        state = self.state.clone()
+        state[:, 36:] = 0
+        for t in range(2):
+            pool.append(
+                state=state,
+                next_state=state,
+                episode=torch.zeros(5, dtype=torch.long),
+                step=torch.full((5,), t),
+                frame=torch.zeros(5, 96),
+                fallen=torch.tensor([True, True, True, False, False]) & bool(t),
+                timeout=torch.tensor([False, False, False, True, False]) & bool(t),
+                command=torch.zeros(5, 3),
+                target=torch.zeros(5, 29),
+                previous=torch.zeros(5, 29),
+            )
+        starts = pool.read(
+            torch.zeros(5, dtype=torch.long), torch.arange(5), starts_only=True
+        )
+        x, y = physical_targets(pool, starts, calibration=True)
+        _, test_y = physical_targets(pool, starts, monitor=True)
+        self.assertEqual(x.shape, (1, 488))
+        self.assertEqual(len(test_y), 2)
+        torch.testing.assert_close(y, torch.tensor([1.75 + 0.99 * (1.75 - 2)]))
+        torch.testing.assert_close(test_y, y.expand(2))
+
     def test_gradient_isolation(self):
         p = self.policy
         net = DynamicsMLP((32, 32))
@@ -62,7 +105,7 @@ class PolicyTests(unittest.TestCase):
             "history_mask": torch.ones(5, 5, dtype=torch.bool),
         }
         command = torch.zeros(5, 3)
-        loss, x, y, _, _ = imagine(
+        loss, x, y, _, _, _ = imagine(
             p.actor, p.critic, net, self.geo, self.joints, p.mirror, b, command, 1.0
         )
         self.assertFalse(x.requires_grad or y.requires_grad)

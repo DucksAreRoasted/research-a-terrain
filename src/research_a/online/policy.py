@@ -126,8 +126,9 @@ def imagine(actor, critic, model, geo, joints, mirror, b, command, bootstrap):
         inputs.append(torch.cat((history.flatten(1), mask.float(), command), 1))
         x = torch.stack(inputs)
         values = critic(x).squeeze(-1)
-        values = values.detach() + bootstrap * (values - values.detach())
-        g, targets = flat_returns(rewards, alive, values)
+        # Keep the continuation value in the survival derivative and lambda
+        # labels. Compute its state derivative separately on this same rollout.
+        g, targets = flat_returns(rewards, alive, values.detach())
         advantage = targets - values[:-1].detach()
         adv = (advantage - advantage.mean()) / advantage.std(correction=0).clamp_min(
             1e-5
@@ -138,7 +139,32 @@ def imagine(actor, critic, model, geo, joints, mirror, b, command, bootstrap):
         lr_loss = -(weights * adv * torch.stack(logps)).mean()
         symmetry = (weights * torch.stack(mirrors)).mean()
         loss = -g.mean() + 0.1 * lr_loss + 2 * symmetry
-        return loss, x[:-1].detach(), targets, g.detach().mean(), symmetry.detach()
+        terminal_weight = weights[-1] * alive[-1].detach() * (0.99**HORIZON)
+        terminal = -(terminal_weight * (values[-1] - values[-1].detach())).mean()
+        return (
+            loss + bootstrap * terminal,
+            x[:-1].detach(),
+            targets,
+            g.detach().mean(),
+            symmetry.detach(),
+            terminal,
+        )
+
+
+def guarded_backward(loss, terminal, parameters, bootstrap):
+    """Limit the terminal contribution to half the other actor gradient's norm."""
+    if not bootstrap:
+        loss.backward()
+        return 0.0
+    params = tuple(parameters)
+    tail = torch.autograd.grad(terminal, params, retain_graph=True)
+    (loss - bootstrap * terminal).backward()
+    base_norm = torch.stack([p.grad.norm() for p in params]).norm()
+    tail_norm = torch.stack([g.norm() for g in tail]).norm()
+    scale = (0.5 * base_norm / tail_norm.clamp_min(1e-12)).clamp(max=bootstrap)
+    for p, g in zip(params, tail, strict=True):
+        p.grad.add_(scale * g)
+    return scale.item()
 
 
 class Policy:
@@ -159,10 +185,11 @@ class Policy:
         self.updates = 0
         self.bootstrap = 0.0
 
-    def update(self, model, geo, b, command):
+    def update(self, model, geo, b, command, replay):
         for opt in self.actor_opts:
             opt.zero_grad(set_to_none=True)
-        loss, x, y, g, symmetry = imagine(
+        bootstrap = min(self.bootstrap, self.updates / 100)
+        loss, x, y, g, symmetry, terminal = imagine(
             self.actor,
             self.critic,
             model,
@@ -171,21 +198,30 @@ class Policy:
             self.mirror,
             b,
             command,
-            min(self.bootstrap, self.updates / 100),
+            bootstrap,
         )
         if not torch.isfinite(loss) or not torch.isfinite(y).all():
             raise FloatingPointError("Invalid imagined return")
-        loss.backward()
+        scale = guarded_backward(loss, terminal, self.actor.parameters(), bootstrap)
         norm = nn.utils.clip_grad_norm_(
             self.actor.parameters(), 1.0, error_if_nonfinite=True
         )
         data = x.flatten(0, 1)
         labels = y.flatten()
+        # Use only completed physical returns as an auxiliary critic target.
+        # One eighth of worlds are reserved for monitoring this calibration.
+        real_x, real_y = physical_targets(replay, b, calibration=True)
+        use_real = len(real_y) >= 64
         losses = []
-        for ids in torch.randperm(len(labels), device=x.device).chunk(4):
+        for i, ids in enumerate(torch.randperm(len(labels), device=x.device).chunk(4)):
             for opt in self.critic_opts:
                 opt.zero_grad(set_to_none=True)
             value_loss = F.smooth_l1_loss(self.critic(data[ids]).flatten(), labels[ids])
+            if use_real:
+                observed = self.critic(real_x[i::4]).flatten()
+                value_loss = 0.5 * value_loss + 0.5 * F.smooth_l1_loss(
+                    observed, real_y[i::4]
+                )
             if not torch.isfinite(value_loss):
                 raise FloatingPointError("Invalid critic loss")
             value_loss.backward()
@@ -205,6 +241,8 @@ class Policy:
         self.updates += 1
         return {
             "actor_loss": loss.item(),
+            "terminal_grad_scale": scale,
+            "physical_labels": len(real_y) if use_real else 0,
             "critic_loss": torch.stack(losses).mean().item(),
             "actor_grad": norm.item(),
             "imagined_return": g.item(),
@@ -230,14 +268,8 @@ class Policy:
 
 
 @torch.no_grad()
-def check_value(critic, replay, seed):
-    """Compare V to discounted realized rewards up to a recorded fall.
-
-    Exclude incomplete and timeout-censored traces. These future outcomes
-    are for aggregate monitoring only and never enter an actor observation.
-    """
-    rng = torch.Generator(device=replay.device).manual_seed(seed)
-    b = replay.sample(2048, generator=rng, starts_only=True)
+def physical_targets(replay, b, *, calibration=False, monitor=False):
+    """Discount through the first physical failure, excluding censored traces."""
     t = b["start"][:, None] + torch.arange(
         min(replay.count, replay.capacity), device=replay.device
     )
@@ -249,14 +281,16 @@ def check_value(critic, replay, seed):
     ended = fall | data["timeout"][slot, env]
     before = (ended.long().cumsum(1) - ended.long()) == 0
     complete = (before & fall).any(1)
-    count = complete.sum().item()
-    if count < 64:
-        return {"value_samples": count, "bootstrap": 0.0}
+    # Reserve pairs so the monitoring split includes both commands.
+    held_out = b["env"] % 16 < 2
+    if calibration:
+        complete &= ~held_out
+    if monitor:
+        complete &= held_out
     cmd = data["command"][slot, env]
     inputs = torch.cat(
         (b["history"].flatten(1), b["history_mask"].float(), cmd[:, 0]), 1
     )
-    v = critic(inputs).flatten()[complete]
     s = unpack(data["next_state"][slot, env].flatten(0, 1))
     smooth = (
         ((data["target"][slot, env] - data["previous"][slot, env]) / 0.25)
@@ -270,6 +304,18 @@ def check_value(critic, replay, seed):
     )
     discount = 0.99 ** torch.arange(t.shape[1], device=t.device)
     actual = (physical * before * valid * discount).sum(1)[complete]
+    return inputs[complete], actual
+
+
+@torch.no_grad()
+def check_value(critic, replay, seed, *, monitor=False):
+    rng = torch.Generator(device=replay.device).manual_seed(seed)
+    b = replay.sample(2048, generator=rng, starts_only=True)
+    inputs, actual = physical_targets(replay, b, monitor=monitor)
+    count = len(actual)
+    if count < 64:
+        return {"value_samples": count, "bootstrap": 0.0}
+    v = critic(inputs).flatten()
     mae = (v - actual).abs().mean()
     center = v - v.mean()
     truth = actual - actual.mean()

@@ -249,14 +249,14 @@ def main():
             if active:
                 if (iteration - 1) % 25 == 0:
                     monitor = check_value(
-                        policy.critic, c.replay, args.seed + iteration
+                        policy.critic, c.replay, args.seed + iteration, monitor=True
                     )
                     policy.bootstrap = monitor["bootstrap"]
                     row.update(monitor)
                 row["bootstrap"] = policy.bootstrap
                 starts = c.replay.sample(batch, generator=rng, starts_only=True)
                 command = c.command[starts["env"]]
-                row.update(policy.update(model, geo, starts, command))
+                row.update(policy.update(model, geo, starts, command, c.replay))
                 row.update(
                     actor_updates=policy.updates, critic_updates=4 * policy.updates
                 )
