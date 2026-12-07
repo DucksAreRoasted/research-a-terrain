@@ -248,14 +248,13 @@ def main():
                 "transitions": c.replay.count * n,
                 "falls": stats[0].item(),
             }
+            saving = iteration % args.save_every == 0 or iteration == args.rounds
             if active:
-                if (iteration - 1) % 25 == 0:
-                    monitor = check_value(
-                        policy.critic, c.replay, args.seed + iteration, monitor=True
-                    )
-                    policy.bootstrap = monitor["bootstrap"]
-                    row.update(monitor)
-                row["bootstrap"] = policy.bootstrap
+                monitor = check_value(
+                    policy.critic, c.replay, args.seed + iteration, monitor=True
+                )
+                policy.bootstrap = monitor["bootstrap"]
+                row.update(monitor)
                 starts = c.replay.sample(batch, generator=rng, starts_only=True)
                 command = c.command[starts["env"]]
                 row.update(policy.update(model, geo, starts, command, c.replay))
@@ -263,6 +262,11 @@ def main():
                     actor_updates=policy.updates,
                     critic_updates=4 * policy.updates + policy.calibration_steps,
                 )
+                if saving:
+                    # Audit the updated critic with the same seed as check_value.py.
+                    audit = check_value(policy.critic, c.replay, 1621, monitor=True)
+                    policy.bootstrap = audit["bootstrap"]
+                    row.update({"checkpoint/" + k: v for k, v in audit.items()})
             if values:
                 row.update(
                     zip(
@@ -279,7 +283,7 @@ def main():
                 row["torch_peak_bytes"] = torch.cuda.max_memory_allocated()
                 print(json.dumps(row), flush=True)
             record(row)
-            if iteration % args.save_every == 0 or iteration == args.rounds:
+            if saving:
                 save(
                     folder / "latest.pt",
                     config,

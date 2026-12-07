@@ -46,6 +46,10 @@ def evaluate(checkpoint):
     feet = geo.feet(unpack(state))[0]
     alive = torch.ones_like(e.steps, dtype=torch.bool)
     sums = e.qpos.new_zeros(e.num_envs, 6)
+    # Change only the command while keeping the entire observation fixed.
+    alternate = command.clone()
+    alternate[:, 0] = SPEEDS[1] - command[:, 0]
+    response = e.qpos.new_zeros(e.num_envs)
     torque = wp.to_torch(e.sim.wp_data.qfrc_actuator)[:, 6:]
     for t in range(STEPS):
         hist = hist.roll(-1, 1)
@@ -54,6 +58,10 @@ def evaluate(checkpoint):
         actions = [torch.zeros_like(prev[:size])]
         for net, h in zip(actors, hist.chunk(len(MODES))[1:], strict=True):
             actions.append(net.mean(h, mask, command).tanh())
+            other = net.mean(h, mask, alternate).tanh()
+            idx = len(actions) - 1
+            ids = slice(idx * size, (idx + 1) * size)
+            response[ids] += (other - actions[-1]).abs().mean(1) * alive[ids]
         state, prev, fall, _ = e.step(torch.cat(actions))
         s = unpack(state)
         vel = mv(heading(s[1]).mT, s[3])[:, :2]
@@ -96,6 +104,7 @@ def evaluate(checkpoint):
                 "duration_s": steps * CONTROL_DT / REPEATS,
                 "velocity_error": err / steps,
                 "vx": vx / steps,
+                "command_action_mae": response[ids].sum().item() / steps,
                 "slip_m_s": slip / max(count, 1),
                 "power_w_50hz": power / steps,
             }
