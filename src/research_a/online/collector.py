@@ -1,0 +1,94 @@
+"""Flat cold-start behavior. Physics and the replay writer share the caller stream."""
+
+import torch
+from torch import nn
+
+from research_a.online.replay import HISTORY, OnlineReplay
+from research_a.robots.g1 import SIM_DT
+
+FRAME = 96
+PROFILES = {"laptop_5070": (256, 128), "server_l40": (4096, 2048)}
+
+
+def proprioception(state, default, previous):
+    """Ideal proprioception for M0. No global position, heading or episode ID."""
+    w, xyz = state[:, 3:4], state[:, 4:7]
+
+    def local(v):
+        cross = torch.linalg.cross(xyz, v)
+        return v + 2 * (torch.linalg.cross(xyz, cross) - w * cross)
+
+    gravity = torch.zeros_like(xyz)
+    gravity[:, 2] = -1
+    return torch.cat((local(gravity), local(state[:, 36:39]), state[:, 39:42],
+                      state[:, 7:36] - default, state[:, 42:], previous), -1)
+
+
+class ColdActor(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(HISTORY * (FRAME + 1) + 3, 512), nn.ELU(),
+            nn.Linear(512, 256), nn.ELU(), nn.Linear(256, 128), nn.ELU(),
+            nn.Linear(128, 29),
+        )
+
+    def forward(self, history, mask, command, epsilon):
+        x = torch.cat((history.flatten(1), mask.to(history.dtype), command), 1)
+        return torch.tanh(self.net(x) + 0.08 * epsilon)
+
+
+class Collector:
+    def __init__(self, env, actor, *, seed=108, capacity=200):
+        if env.loads is None or env.steps.any():
+            raise ValueError("Start at reset with foot_sensors=True")
+        self.env = env
+        self.actor = actor
+        n = env.num_envs
+        self.replay = OnlineReplay(n, env.device, capacity)
+        self.generator = torch.Generator(device=env.device).manual_seed(seed)
+        self.history = env.qpos.new_zeros(n, HISTORY, FRAME)
+        self.command = env.qpos.new_zeros(n, 3)
+        self.lag = torch.arange(HISTORY - 1, -1, -1, device=env.device)
+        self.active = torch.zeros(n, 2, device=env.device, dtype=torch.bool)
+
+    @torch.no_grad()
+    def collect(self, steps=5, policy_version=0):
+        if steps < 1:
+            raise ValueError("Expected a positive number of transitions")
+        e = self.env
+        stats = e.steps.new_zeros(4)
+        for _ in range(steps):
+            state = e.state()
+            previous = e.joints.from_controls(e.ctrl)
+            frame = proprioception(state, e.joints.default, previous)
+            self.history = self.history.roll(-1, 1)
+            self.history[:, -1] = frame
+            mask = e.steps[:, None] >= self.lag
+            eps = torch.randn(e.ctrl.shape, device=e.device, generator=self.generator)
+            action = self.actor(self.history, mask, self.command, eps)
+            noise = torch.empty_like(action).uniform_(-0.02, 0.02, generator=self.generator)
+            raw = action + noise
+            requested = e.joints.default + 0.25 * raw
+            successor, target, fallen, timeout = e.step(raw)
+            if not (torch.isfinite(successor).all() & torch.isfinite(e.loads).all()):
+                raise FloatingPointError("Invalid physics or foot load")
+            before = self.active
+            for load in e.loads.unbind(1):
+                self.active = torch.where(self.active, load > 10, load >= 35)
+            self.replay.append(
+                state=state, next_state=successor, episode=e.episode, step=e.steps - 1,
+                fallen=fallen, timeout=timeout, frame=frame, command=self.command,
+                previous=previous, action=action, noise=noise, requested=requested,
+                target=target, policy_version=torch.full_like(e.steps, policy_version),
+                load=e.loads, impulse=e.loads.sum(1) * SIM_DT,
+                contact=before, next_contact=self.active,
+            )
+            stats += torch.stack((fallen.sum(), timeout.sum(), (requested != target).sum(),
+                                  self.active.sum()))
+            ids = (fallen | timeout).nonzero().flatten()
+            if ids.numel():
+                e.reset(ids)
+                self.history[ids] = 0
+                self.active[ids] = False
+        return stats
