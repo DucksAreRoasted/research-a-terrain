@@ -11,7 +11,13 @@ from research_a.online.actions import JointTargets
 from research_a.online.collector import ColdActor
 from research_a.online.dynamics import FlatGeometry, new_model
 from research_a.online.env import flat_model
-from research_a.online.policy import Mirror, Policy, check_value, imagine
+from research_a.online.policy import (
+    Mirror,
+    Policy,
+    check_value,
+    guarded_backward,
+    imagine,
+)
 from research_a.online.replay import OnlineReplay
 
 
@@ -27,6 +33,7 @@ def diagnose(path):
     p = Policy(actor, JointTargets(m, "cpu"))
     p.load_state_dict(s["policy"])
     row = check_value(p.critic, r, 1621)
+    row["monitor"] = check_value(p.critic, r, 1621, monitor=True)
     geo = FlatGeometry(m, "cuda")
     joints = JointTargets(m, "cuda")
     net = new_model("cuda")
@@ -43,9 +50,17 @@ def diagnose(path):
         gradients = []
         for scale in (0.0, 1.0):
             torch.manual_seed(1041 + i)
-            loss = imagine(actor, p.critic, net, geo, joints, mirror, b, cmd, scale)[0]
-            grad = torch.autograd.grad(loss, tuple(actor.parameters()))
+            loss, _, _, _, _, tail = imagine(
+                actor, p.critic, net, geo, joints, mirror, b, cmd, scale
+            )
+            grad = torch.autograd.grad(
+                loss, tuple(actor.parameters()), retain_graph=bool(scale)
+            )
             gradients.append(torch.cat([g.flatten() for g in grad]))
+        # Stress the cap even if the value check would switch the path off.
+        actor.zero_grad(set_to_none=True)
+        applied = guarded_backward(loss, tail, actor.parameters(), 1.0)
+        guarded = torch.cat([p.grad.flatten() for p in actor.parameters()])
         base, full = gradients
         terminal = full - base
         results.append(
@@ -55,6 +70,8 @@ def diagnose(path):
                     terminal.norm(),
                     F.cosine_similarity(base, full, dim=0),
                     F.cosine_similarity(base, terminal, dim=0),
+                    F.cosine_similarity(base, guarded, dim=0),
+                    base.new_tensor(applied),
                 )
             )
         )
@@ -63,6 +80,7 @@ def diagnose(path):
         iteration=s["iteration"],
         batches=len(results),
         batch=512,
+        guarded_opposite_batches=(result[:, 4] < 0).sum().item(),
         opposite_batches=(result[:, 2] < 0).sum().item(),
     )
     row.update(
@@ -72,6 +90,8 @@ def diagnose(path):
                 "terminal_norm",
                 "cosine_full_detached",
                 "cosine_terminal_detached",
+                "cosine_guarded_detached",
+                "guarded_scale",
             ),
             result.mean(0).tolist(),
             strict=True,
