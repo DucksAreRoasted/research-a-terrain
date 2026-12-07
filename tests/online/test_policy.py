@@ -14,6 +14,7 @@ if find_spec("mjlab") and find_spec("torch"):
     from research_a.online.env import flat_model
     from research_a.online.policy import (
         Policy,
+        balance_cost,
         flat_returns,
         frame,
         guarded_backward,
@@ -93,6 +94,51 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(len(test_y), 2)
         torch.testing.assert_close(y, torch.tensor([1.75 + 0.99 * (1.75 - 2)]))
         torch.testing.assert_close(test_y, y.expand(2))
+
+    def test_balance_translation_and_command(self):
+        state = self.state.clone()
+        state[:, 36:39] = 0
+        command = torch.zeros(5, 3)
+        original = balance_cost(unpack(state), command, self.geo)
+        state[:, :2] += 1.5
+        state[:, 36] = command[:, 0] = 0.2
+        torch.testing.assert_close(
+            balance_cost(unpack(state), command, self.geo), original
+        )
+
+    def test_paired_rollout_has_common_noise_and_separate_commands(self):
+        p = self.policy
+        net = DynamicsMLP((32, 32))
+        net.y_scale.fill_(0.005)
+        # A command-blind actor must generate the same history in both branches.
+        with torch.no_grad():
+            p.actor.net[0].weight[:, -3:] = 0
+        b = {
+            "state": self.state[:, None],
+            "previous": self.joints.default.expand(5, 1, 29),
+            "history": torch.randn(5, 5, 96),
+            "history_mask": torch.ones(5, 5, dtype=torch.bool),
+        }
+        loss, x, y, *_ = imagine(
+            p.actor,
+            p.critic,
+            net,
+            self.geo,
+            self.joints,
+            p.mirror,
+            b,
+            torch.zeros(5, 3),
+            0.0,
+            balance_weight=3,
+            paired_weight=2,
+        )
+        torch.testing.assert_close(x[:, :5, :-3], x[:, 5:, :-3])
+        self.assertTrue((x[:, :5, -3] == 0).all())
+        self.assertTrue((x[:, 5:, -3] == 0.2).all())
+        self.assertEqual(y.shape, (8, 10))
+        loss.backward()
+        self.assertTrue(torch.isfinite(p.actor.net[0].weight.grad).all())
+        self.assertTrue(all(v.grad is None for v in net.parameters()))
 
     def test_gradient_isolation(self):
         p = self.policy

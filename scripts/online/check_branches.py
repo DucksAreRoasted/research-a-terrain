@@ -11,7 +11,7 @@ from research_a.models.rollout import advance, unpack
 from research_a.online.collector import ColdActor, proprioception
 from research_a.online.dynamics import FlatGeometry, new_model
 from research_a.online.env import FlatG1
-from research_a.online.policy import reward
+from research_a.online.policy import balance_cost, reward
 from research_a.online.replay import FRAME, HISTORY
 
 # A pass only opens development at that horizon, under this perturbation scale.
@@ -85,16 +85,30 @@ def run(model, actor, env, geo, prefix, speed, scale, horizons):
             x = x.unflatten(0, (STARTS, BRANCHES))
             return x[:, 1 : 1 + DIRECTIONS] - x[:, 1 + DIRECTIONS :]
 
-        grads = torch.autograd.grad(
-            forecast[::BRANCHES].sum(), actions, retain_graph=True
-        )
-        linear = sum(
-            (g[::BRANCHES, None] * diff(a)).sum(-1)
-            for g, a in zip(grads, actions, strict=True)
-        )
+        def directional_derivative(score):
+            grads = torch.autograd.grad(
+                score[::BRANCHES].sum(), actions, retain_graph=True
+            )
+            return sum(
+                (g[::BRANCHES, None] * diff(a)).sum(-1)
+                for g, a in zip(grads, actions, strict=True)
+            )
+
+        linear = directional_derivative(forecast)
         real = diff(truth)
         predicted = diff(forecast)
-        if not torch.isfinite(torch.stack((linear, real, predicted))).all():
+        physical_cost = diff(balance_cost(unpack(initial), command, geo))
+        model_cost = balance_cost(state, command, geo)
+        cost_gradient = directional_derivative(model_cost)
+        scores = (
+            linear,
+            real,
+            predicted,
+            physical_cost,
+            diff(model_cost),
+            cost_gradient,
+        )
+        if not torch.isfinite(torch.stack(scores)).all():
             raise FloatingPointError("Nonfinite branch outcome")
 
         def agreement(x, reference):
@@ -115,6 +129,8 @@ def run(model, actor, env, geo, prefix, speed, scale, horizons):
                 "scale": scale,
                 "ranking": agreement(predicted, real),
                 "gradient": agreement(linear, real),
+                "balance_ranking": agreement(diff(model_cost), physical_cost),
+                "balance_gradient": agreement(cost_gradient, physical_cost),
                 "actual_spread": real.abs().mean().item(),
                 "predicted_spread": predicted.abs().mean().item(),
             }

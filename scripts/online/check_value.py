@@ -51,7 +51,17 @@ def diagnose(path):
         for scale in (0.0, 1.0):
             torch.manual_seed(1041 + i)
             loss, _, _, _, _, tail = imagine(
-                actor, p.critic, net, geo, joints, mirror, b, cmd, scale
+                actor,
+                p.critic,
+                net,
+                geo,
+                joints,
+                mirror,
+                b,
+                cmd,
+                scale,
+                balance_weight=p.balance_weight,
+                paired_weight=p.paired_weight,
             )
             grad = torch.autograd.grad(
                 loss, tuple(actor.parameters()), retain_graph=bool(scale)

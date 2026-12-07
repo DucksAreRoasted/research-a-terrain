@@ -80,16 +80,59 @@ def flat_returns(rewards, survival, values):
     return returns[-1], torch.stack(targets[::-1])
 
 
-def imagine(actor, critic, model, geo, joints, mirror, b, command, bootstrap):
-    state = unpack(b["state"][:, 0])
+def balance_cost(state, command, geo):
+    """Flat-ground proxy for pelvis drift relative to the two foot sites."""
+    p, r, _, v, _, _ = state
+    feet = geo.feet(state)[0]
+    local = heading(r).mT
+    offset = mv(local, p - feet.mean(1))[:, :2]
+    speed_error = mv(local, v)[:, :2] - command[:, :2]
+    # Inverted-pendulum time scale at a nominal pelvis height of 0.72 m.
+    drift = offset + math.sqrt(0.72 / 9.81) * speed_error
+    return F.smooth_l1_loss(
+        drift / 0.10, torch.zeros_like(drift), reduction="none"
+    ).sum(1)
+
+
+def imagine(
+    actor,
+    critic,
+    model,
+    geo,
+    joints,
+    mirror,
+    b,
+    command,
+    bootstrap,
+    *,
+    balance_weight=0.0,
+    paired_weight=0.0,
+):
+    initial = b["state"][:, 0]
     prev = b["previous"][:, 0]
     history, mask = b["history"], b["history_mask"]
+    if paired_weight:
+        # Replay supplies the physical labels for the original commands only.
+        # Both imagined branches start from exactly the same causal history.
+        initial, prev, history, mask = (
+            torch.cat((x, x)) for x in (initial, prev, history, mask)
+        )
+        stop = torch.zeros_like(command)
+        go = stop.clone()
+        go[:, 0] = 0.2
+        command = torch.cat((stop, go))
+    state = unpack(initial)
+    speeds = []
     rewards, alive, inputs, logps, mirrors = [], [], [], [], []
     with frozen(model), frozen(critic):
         for _ in range(HORIZON):
             inputs.append(torch.cat((history.flatten(1), mask.float(), command), 1))
             mean = actor.mean(history, mask, command)
-            z = mean + 0.08 * torch.randn_like(mean)
+            if paired_weight:
+                noise = torch.randn_like(mean[: len(stop)]).repeat(2, 1)
+            else:
+                noise = torch.randn_like(mean)
+            z = mean + 0.08 * noise
             a = z.tanh()
             # Score-function term treats the sampled action and its conditioning state as fixed.
             center = actor.mean(history.detach(), mask, command)
@@ -112,6 +155,8 @@ def imagine(actor, critic, model, geo, joints, mirror, b, command, bootstrap):
             out = model(geo.features(state, target, prev))
             state = advance(state, out[:, :70])
             p, r = state[:2]
+            if paired_weight:
+                speeds.append(mv(heading(r).mT, state[3])[:, 0])
             live = torch.sigmoid((p[:, 2] - 0.5) * 60) * torch.sigmoid(
                 (r[:, 2, 2] - 0.65) * 40
             )
@@ -140,6 +185,20 @@ def imagine(actor, critic, model, geo, joints, mirror, b, command, bootstrap):
         symmetry = (weights * torch.stack(mirrors)).mean()
         loss = -g.mean() + 0.1 * lr_loss + 2 * symmetry
         terminal_weight = weights[-1] * alive[-1].detach() * (0.99**HORIZON)
+        if paired_weight:
+            slow, fast = torch.stack(speeds).mean(0).chunk(2)
+            support = torch.minimum(*terminal_weight.chunk(2))
+            gap = go[:, 0] - stop[:, 0]
+            error = (fast - slow - gap) / gap
+            loss = loss + paired_weight * (support * error.square()).mean()
+        if balance_weight:
+            # Only the actor sees this auxiliary objective. Stop gradients
+            # through survival so termination cannot reduce the penalty.
+            loss = (
+                loss
+                + balance_weight
+                * (terminal_weight * balance_cost(state, command, geo)).mean()
+            )
         terminal = -(terminal_weight * (values[-1] - values[-1].detach())).mean()
         return (
             loss + bootstrap * terminal,
@@ -185,6 +244,8 @@ class Policy:
         self.updates = 0
         self.calibration_steps = 0
         self.bootstrap = 0.0
+        self.balance_weight = 0.0
+        self.paired_weight = 0.0
 
     def update(self, model, geo, b, command, replay):
         for opt in self.actor_opts:
@@ -200,6 +261,8 @@ class Policy:
             b,
             command,
             bootstrap,
+            balance_weight=self.balance_weight,
+            paired_weight=self.paired_weight,
         )
         if not torch.isfinite(loss) or not torch.isfinite(y).all():
             raise FloatingPointError("Invalid imagined return")
@@ -242,6 +305,8 @@ class Policy:
         self.updates += 1
         return {
             "actor_loss": loss.item(),
+            "balance_weight": self.balance_weight,
+            "paired_weight": self.paired_weight,
             "terminal_grad_scale": scale,
             "physical_weight": 0.9 if use_real else 0.0,
             "physical_labels": len(real_y) if use_real else 0,
@@ -254,6 +319,8 @@ class Policy:
     def state_dict(self):
         return {
             "bootstrap": self.bootstrap,
+            "balance_weight": self.balance_weight,
+            "paired_weight": self.paired_weight,
             "ema": self.ema.state_dict(),
             "critic": self.critic.state_dict(),
             "opts": [o.state_dict() for o in (*self.actor_opts, *self.critic_opts)],
@@ -267,6 +334,8 @@ class Policy:
             o.load_state_dict(st)
         self.updates = s["updates"]
         self.bootstrap = s.get("bootstrap", 0.0)
+        self.balance_weight = s.get("balance_weight", 0.0)
+        self.paired_weight = s.get("paired_weight", 0.0)
 
 
 @torch.no_grad()

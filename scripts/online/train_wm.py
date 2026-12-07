@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import subprocess
 import time
 from pathlib import Path
@@ -160,7 +161,22 @@ def main():
         help="Enable 8-step flat policy updates after 300 warm-up rounds",
     )
     p.add_argument("--save-every", type=int, default=100)
+    p.add_argument(
+        "--balance-weight",
+        type=float,
+        help="Actor terminal drift penalty, inherited on resume",
+    )
+    p.add_argument(
+        "--paired-weight",
+        type=float,
+        help="Pair stop and forward imaginations with common noise, inherited on resume",
+    )
     args = p.parse_args()
+    for weight in (args.balance_weight, args.paired_weight):
+        if weight is not None and (
+            not args.policy or not math.isfinite(weight) or weight < 0
+        ):
+            p.error("Actor penalties require --policy and finite nonnegative weights")
     if args.rounds < 2 or args.save_every < 1:
         p.error("Need at least two rounds and a positive save interval")
     n, batch = PROFILES[args.profile]
@@ -199,6 +215,10 @@ def main():
             p.error("Target must be later than the checkpoint")
     else:
         calibrate(model, geo, train)
+    if args.balance_weight is not None:
+        policy.balance_weight = args.balance_weight
+    if args.paired_weight is not None:
+        policy.paired_weight = args.paired_weight
     del train
     with (
         SummaryWriter(str(folder)) as writer,
@@ -218,6 +238,8 @@ def main():
                 "gpu": torch.cuda.get_device_name(),
                 "torch_version": str(torch.__version__),
                 "start": iteration,
+                "balance_weight": policy.balance_weight if policy else 0.0,
+                "paired_weight": policy.paired_weight if policy else 0.0,
                 "initial": evaluate(model, geo, valid),
             }
         )
