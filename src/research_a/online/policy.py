@@ -183,6 +183,7 @@ class Policy:
         self.mirror = Mirror(joints)
         self.joints = joints
         self.updates = 0
+        self.calibration_steps = 0
         self.bootstrap = 0.0
 
     def update(self, model, geo, b, command, replay):

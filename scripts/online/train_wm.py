@@ -93,6 +93,7 @@ def save(path, config, iteration, c, model, opts, rng, updates, stats, policy, v
         "updates": updates,
         "stats": stats,
         "policy": policy.state_dict() if policy else None,
+        "critic_calibration_steps": policy.calibration_steps if policy else 0,
         "validation": valid,
         "model": model.state_dict(),
         "actor": c.actor.state_dict(),
@@ -122,6 +123,7 @@ def restore(path, config, c, model, opts, rng, policy, valid):
         raise ValueError("Use --policy for a joint checkpoint")
     if s.get("policy"):
         policy.load_state_dict(s["policy"])
+        policy.calibration_steps = s.get("critic_calibration_steps", 0)
     if "validation" in s:
         valid.update({k: v.to(c.env.device) for k, v in s["validation"].items()})
     model.load_state_dict(s["model"])
@@ -258,7 +260,8 @@ def main():
                 command = c.command[starts["env"]]
                 row.update(policy.update(model, geo, starts, command, c.replay))
                 row.update(
-                    actor_updates=policy.updates, critic_updates=4 * policy.updates
+                    actor_updates=policy.updates,
+                    critic_updates=4 * policy.updates + policy.calibration_steps,
                 )
             if values:
                 row.update(
