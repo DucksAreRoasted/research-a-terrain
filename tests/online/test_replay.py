@@ -5,6 +5,7 @@ from importlib.util import find_spec
 
 if find_spec("torch"):
     import torch
+
     from research_a.online.collector import ColdActor, Collector, proprioception
     from research_a.online.replay import OnlineReplay
 
@@ -96,6 +97,36 @@ class ReplayTest(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("mjlab") and find_spec("torch"), "Requires mjlab")
 class CollectorTest(unittest.TestCase):
+    def test_load_trace_against_cpu(self):
+        if not torch.cuda.is_available():
+            self.skipTest("Requires CUDA")
+        import mujoco
+        import numpy as np
+
+        from research_a.online.env import FlatG1
+
+        e = FlatG1(1, foot_sensors=True)
+        m = e.model
+        d = mujoco.MjData(m)
+        mujoco.mj_resetDataKeyframe(m, d, m.key("init_state").id)
+        cmd = torch.zeros_like(e.ctrl)
+        cmd[0, 0] = 0.1
+        for _ in range(4):
+            e.step(cmd)
+            d.ctrl[:] = e.ctrl[0].cpu().numpy()
+            trace = []
+            for _ in range(10):
+                mujoco.mj_step(m, d)
+                trace.append(
+                    [
+                        abs(d.sensor(f"{side}_ground_force").data[2])
+                        for side in ("left", "right")
+                    ]
+                )
+            np.testing.assert_allclose(
+                e.loads[0].cpu().numpy(), trace, atol=0.1, rtol=1e-3
+            )
+
     def test_physics_boundary(self):
         if not torch.cuda.is_available():
             self.skipTest("Requires CUDA")
@@ -103,7 +134,9 @@ class CollectorTest(unittest.TestCase):
 
         e = FlatG1(4, max_steps=10, foot_sensors=True)
         c = Collector(e, ColdActor().cuda())
-        c.collect(7)
+        c.collect(3)
+        live = c.history.clone()
+        c.collect(4)
         e.qpos[0, 2] = 0.4
         # Keep the transition boundary consistent with the injected perturbation.
         c.replay.data["next_state"][6, 0, 2] = 0.4
@@ -118,6 +151,11 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue((b["load"][1:].amax(dim=(0, 1, 2)) > 35).all())
         self.assertFalse(c.history[0].any())
         c.collect(8)
+        restored = c.replay.read(
+            torch.tensor([2], device=e.device), torch.tensor([1], device=e.device)
+        )
+        torch.testing.assert_close(restored["history"][0], live[1], rtol=0, atol=0)
+        torch.testing.assert_close(restored["impulse"], restored["load"].sum(2) * 0.002)
         b = c.replay.read(
             torch.tensor([8], device=e.device), torch.tensor([0], device=e.device)
         )

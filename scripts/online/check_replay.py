@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import platform
 import subprocess
 import time
 from importlib.metadata import version
@@ -38,8 +39,8 @@ def main():
     p.add_argument("--rounds", type=int, default=100)
     p.add_argument("--seed", type=int, default=108)
     args = p.parse_args()
-    if args.rounds < 1:
-        p.error("rounds must be positive")
+    if args.rounds < 2:
+        p.error("at least two rounds are required for one window")
     n, batch = PROFILES[args.profile]
     torch.manual_seed(args.seed)
     env = FlatG1(n, foot_sensors=True)
@@ -61,21 +62,26 @@ def main():
             print(json.dumps(row, sort_keys=True), file=log, flush=True)
 
         record(
-            dict(
-                profile=args.profile,
-                seed=args.seed,
-                envs=n,
-                batch=batch,
-                gpu=torch.cuda.get_device_name(),
-                capacity=r.capacity,
-                commit=subprocess.check_output(
+            {
+                "profile": args.profile,
+                "seed": args.seed,
+                "envs": n,
+                "batch": batch,
+                "gpu": torch.cuda.get_device_name(),
+                "capacity": r.capacity,
+                "python": platform.python_version(),
+                "cuda": torch.version.cuda,
+                "collect_steps": 5,
+                "samples_per_round": 4,
+                "max_episode_steps": env.max_steps,
+                "commit": subprocess.check_output(
                     ["git", "rev-parse", "HEAD"], text=True
                 ).strip(),
-                packages={
+                "packages": {
                     k: version(k)
                     for k in ("torch", "mjlab", "mujoco", "mujoco-warp", "warp-lang")
                 },
-            )
+            }
         )
         for i in range(args.rounds):
             stats += c.collect()
@@ -93,23 +99,23 @@ def main():
                 elapsed = time.perf_counter() - begin
                 falls, timeouts, clipped, active = stats.tolist()
                 total = n * r.count
-                metrics = dict(
-                    rounds=i + 1,
-                    transitions=total,
-                    wraps=r.count // r.capacity,
-                    windows=sampled,
-                    skipped_insufficient=skips,
-                    falls=falls,
-                    timeouts=timeouts,
-                    saturation=clipped / (29 * total),
-                    contact_fraction=active / (2 * total),
-                    seconds=elapsed,
-                    transitions_per_s=total / elapsed,
-                    optimizer_steps=0,
-                    replay_bytes=sum(x.nbytes for x in r.data.values())
+                metrics = {
+                    "rounds": i + 1,
+                    "transitions": total,
+                    "wraps": r.count // r.capacity,
+                    "windows": sampled,
+                    "skipped_insufficient": skips,
+                    "falls": falls,
+                    "timeouts": timeouts,
+                    "saturation": clipped / (29 * total),
+                    "contact_fraction": active / (2 * total),
+                    "seconds": elapsed,
+                    "transitions_per_s": total / elapsed,
+                    "optimizer_steps": 0,
+                    "replay_bytes": sum(x.nbytes for x in r.data.values())
                     + r.generation.nbytes,
-                    torch_peak_bytes=torch.cuda.max_memory_allocated(),
-                )
+                    "torch_peak_bytes": torch.cuda.max_memory_allocated(),
+                }
                 record(metrics)
                 print(json.dumps(metrics), flush=True)
         if not sampled or not active:

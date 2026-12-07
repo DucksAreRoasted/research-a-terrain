@@ -2,6 +2,7 @@
 
 import torch
 
+FRAME = 96
 HISTORY = 5
 HORIZON = 8
 
@@ -33,8 +34,14 @@ class OnlineReplay:
         )
         if self.data and self.data.keys() != row.keys():
             raise ValueError("Replay schema changed")
+        if frame.shape != (self.num_envs, FRAME):
+            raise ValueError("Expected a single proprioceptive frame per world")
         for key, value in row.items():
-            if value.device != self.device or value.shape[0] != self.num_envs:
+            if (
+                value.ndim == 0
+                or value.device != self.device
+                or value.shape[0] != self.num_envs
+            ):
                 raise ValueError(f"Invalid batch for {key}")
             if self.data and (
                 value.shape != self.data[key].shape[1:]
@@ -51,7 +58,7 @@ class OnlineReplay:
                 raise ValueError("Invalid episode metadata")
         if state.shape != (self.num_envs, 71) or next_state.shape != state.shape:
             raise ValueError("Expected G1 states")
-        valid = (step >= 0) & ~(fallen & timeout)
+        valid = (episode >= 0) & (step >= 0) & ~(fallen & timeout)
         if self.count:
             prev = (self.count - 1) % self.capacity
             ended = self.data["fallen"][prev] | self.data["timeout"][prev]

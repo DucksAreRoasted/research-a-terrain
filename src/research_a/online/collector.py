@@ -3,10 +3,9 @@
 import torch
 from torch import nn
 
-from research_a.online.replay import HISTORY, OnlineReplay
+from research_a.online.replay import FRAME, HISTORY, OnlineReplay
 from research_a.robots.g1 import SIM_DT
 
-FRAME = 96
 PROFILES = {"laptop_5070": (256, 128), "server_l40": (4096, 2048)}
 
 
