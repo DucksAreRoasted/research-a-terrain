@@ -5,7 +5,7 @@ from torch import nn
 
 
 class DynamicsMLP(nn.Module):
-    def __init__(self):
+    def __init__(self, widths=(512, 256, 256)):
         super().__init__()
         for name, width in (
             ("x_mean", 264),
@@ -16,18 +16,12 @@ class DynamicsMLP(nn.Module):
             self.register_buffer(
                 name, torch.full((width,), float(name.endswith("scale")))
             )
-        self.net = nn.Sequential(
-            nn.Linear(264, 512),
-            nn.LayerNorm(512),
-            nn.SiLU(),
-            nn.Linear(512, 256),
-            nn.LayerNorm(256),
-            nn.SiLU(),
-            nn.Linear(256, 256),
-            nn.LayerNorm(256),
-            nn.SiLU(),
-            nn.Linear(256, 72),
-        )
+        layers = []
+        inputs = 264
+        for width in widths:
+            layers.extend((nn.Linear(inputs, width), nn.LayerNorm(width), nn.SiLU()))
+            inputs = width
+        self.net = nn.Sequential(*layers, nn.Linear(inputs, 72))
 
     @torch.no_grad()
     def fit_scales(self, x, y):

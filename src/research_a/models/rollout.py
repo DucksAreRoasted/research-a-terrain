@@ -65,7 +65,21 @@ def advance(s, d):
     )
 
 
-class Geometry:
+class LegKinematics:
+    """Two six-joint leg chains in qpos order, with per-foot sole offsets."""
+
+    def feet(self, s):
+        p, r, q = s[:3]
+        rot = self.rest @ expmap(q[:, :12].reshape(-1, 2, 6, 1) * self.axis)
+        foot = p[:, None, :]
+        orient = r[:, None]
+        for j in range(6):
+            foot = foot + mv(orient, self.pos[:, j])
+            orient = orient @ rot[:, :, j]
+        return foot + mv(orient, self.bottom), orient
+
+
+class Geometry(LegKinematics):
     """Metric geometry. Spatial bins only shortlist candidates, never average heights."""
 
     def __init__(self, query, names, device, dtype=torch.float32):
@@ -147,16 +161,6 @@ class Geometry:
             valid = ok.any(-1)
             slope = self.planes[selected][..., 7:]
         return (slope[..., :2] * xy).sum(-1) + slope[..., 2], valid
-
-    def feet(self, s):
-        p, r, q = s[:3]
-        rot = self.rest @ expmap(q[:, :12].reshape(-1, 2, 6, 1) * self.axis)
-        foot = p[:, None, :]
-        orient = r[:, None]
-        for j in range(6):
-            foot = foot + mv(orient, self.pos[:, j])
-            orient = orient @ rot[:, :, j]
-        return foot + mv(orient, self.bottom), orient
 
     def features(self, s, ids, commands):
         p, r, q, v, w, dq = s
