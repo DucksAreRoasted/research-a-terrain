@@ -94,6 +94,17 @@ def balance_cost(state, command, geo):
     ).sum(1)
 
 
+def paired_speed_cost(slow, fast, gap, *, absolute):
+    """Compare mean speeds for a stop command and a positive forward command."""
+    error = (fast - slow - gap) / gap
+    penalty = error.square()
+    if absolute:
+        # Gap alone is invariant to a common backward velocity. Adding the
+        # sum error preserves its coefficient and anchors both speeds.
+        penalty = penalty + ((fast + slow - gap) / gap).square()
+    return penalty
+
+
 def imagine(
     actor,
     critic,
@@ -107,6 +118,7 @@ def imagine(
     *,
     balance_weight=0.0,
     paired_weight=0.0,
+    absolute_pair=False,
 ):
     initial = b["state"][:, 0]
     prev = b["previous"][:, 0]
@@ -189,8 +201,8 @@ def imagine(
             slow, fast = torch.stack(speeds).mean(0).chunk(2)
             support = torch.minimum(*terminal_weight.chunk(2))
             gap = go[:, 0] - stop[:, 0]
-            error = (fast - slow - gap) / gap
-            loss = loss + paired_weight * (support * error.square()).mean()
+            penalty = paired_speed_cost(slow, fast, gap, absolute=absolute_pair)
+            loss = loss + paired_weight * (support * penalty).mean()
         if balance_weight:
             # Only the actor sees this auxiliary objective. Stop gradients
             # through survival so termination cannot reduce the penalty.
@@ -246,6 +258,7 @@ class Policy:
         self.bootstrap = 0.0
         self.balance_weight = 0.0
         self.paired_weight = 0.0
+        self.absolute_pair = False
 
     def update(self, model, geo, b, command, replay):
         for opt in self.actor_opts:
@@ -263,6 +276,7 @@ class Policy:
             bootstrap,
             balance_weight=self.balance_weight,
             paired_weight=self.paired_weight,
+            absolute_pair=self.absolute_pair,
         )
         if not torch.isfinite(loss) or not torch.isfinite(y).all():
             raise FloatingPointError("Invalid imagined return")
@@ -307,6 +321,7 @@ class Policy:
             "actor_loss": loss.item(),
             "balance_weight": self.balance_weight,
             "paired_weight": self.paired_weight,
+            "absolute_pair": self.absolute_pair,
             "terminal_grad_scale": scale,
             "physical_weight": 0.9 if use_real else 0.0,
             "physical_labels": len(real_y) if use_real else 0,
@@ -321,6 +336,7 @@ class Policy:
             "bootstrap": self.bootstrap,
             "balance_weight": self.balance_weight,
             "paired_weight": self.paired_weight,
+            "absolute_pair": self.absolute_pair,
             "ema": self.ema.state_dict(),
             "critic": self.critic.state_dict(),
             "opts": [o.state_dict() for o in (*self.actor_opts, *self.critic_opts)],
@@ -336,6 +352,7 @@ class Policy:
         self.bootstrap = s.get("bootstrap", 0.0)
         self.balance_weight = s.get("balance_weight", 0.0)
         self.paired_weight = s.get("paired_weight", 0.0)
+        self.absolute_pair = s.get("absolute_pair", False)
 
 
 @torch.no_grad()

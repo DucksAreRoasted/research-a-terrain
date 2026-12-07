@@ -171,7 +171,15 @@ def main():
         type=float,
         help="Pair stop and forward imaginations with common noise, inherited on resume",
     )
+    p.add_argument(
+        "--absolute-pair",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Constrain absolute speeds in paired rollouts, inherited on resume",
+    )
     args = p.parse_args()
+    if args.absolute_pair and not args.policy:
+        p.error("--absolute-pair requires --policy")
     for weight in (args.balance_weight, args.paired_weight):
         if weight is not None and (
             not args.policy or not math.isfinite(weight) or weight < 0
@@ -219,6 +227,13 @@ def main():
         policy.balance_weight = args.balance_weight
     if args.paired_weight is not None:
         policy.paired_weight = args.paired_weight
+    if policy is not None:
+        if args.absolute_pair and not policy.paired_weight:
+            p.error("--absolute-pair requires a positive paired weight")
+        if args.absolute_pair is not None:
+            policy.absolute_pair = args.absolute_pair
+        if not policy.paired_weight:
+            policy.absolute_pair = False
     del train
     with (
         SummaryWriter(str(folder)) as writer,
@@ -240,6 +255,7 @@ def main():
                 "start": iteration,
                 "balance_weight": policy.balance_weight if policy else 0.0,
                 "paired_weight": policy.paired_weight if policy else 0.0,
+                "absolute_pair": policy.absolute_pair if policy else False,
                 "initial": evaluate(model, geo, valid),
             }
         )

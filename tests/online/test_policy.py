@@ -19,6 +19,7 @@ if find_spec("mjlab") and find_spec("torch"):
         frame,
         guarded_backward,
         imagine,
+        paired_speed_cost,
         physical_targets,
     )
     from research_a.online.replay import OnlineReplay
@@ -105,6 +106,17 @@ class PolicyTests(unittest.TestCase):
         torch.testing.assert_close(
             balance_cost(unpack(state), command, self.geo), original
         )
+
+    def test_absolute_pair_rejects_backward_shift(self):
+        slow = torch.tensor([0.0, -0.2], requires_grad=True)
+        fast = torch.tensor([0.2, 0.0], requires_grad=True)
+        relative = paired_speed_cost(slow, fast, 0.2, absolute=False)
+        torch.testing.assert_close(relative, torch.zeros(2))
+        cost = paired_speed_cost(slow, fast, 0.2, absolute=True)
+        torch.testing.assert_close(cost, torch.tensor([0.0, 4.0]))
+        cost.sum().backward()
+        self.assertLess(slow.grad[1], 0)
+        self.assertLess(fast.grad[1], 0)
 
     def test_paired_rollout_has_common_noise_and_separate_commands(self):
         p = self.policy

@@ -62,6 +62,7 @@ def diagnose(path):
                 scale,
                 balance_weight=p.balance_weight,
                 paired_weight=p.paired_weight,
+                absolute_pair=p.absolute_pair,
             )
             grad = torch.autograd.grad(
                 loss, tuple(actor.parameters()), retain_graph=bool(scale)
