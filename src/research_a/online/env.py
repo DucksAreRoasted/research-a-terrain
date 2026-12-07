@@ -35,7 +35,9 @@ def flat_model(*, foot_sensors=False):
 class FlatG1:
     """State is [qpos(36), qvel(35)]. Read snapshots before resetting done rows."""
 
-    def __init__(self, num_envs, device="cuda:0", max_steps=1000, *, foot_sensors=False):
+    def __init__(
+        self, num_envs, device="cuda:0", max_steps=1000, *, foot_sensors=False
+    ):
         if num_envs < 1 or max_steps < 1:
             raise ValueError("Positive batch and episode length required")
         self.device = torch.device(device)

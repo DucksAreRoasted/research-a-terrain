@@ -18,19 +18,35 @@ class OnlineReplay:
         self.data = {}
 
     @torch.no_grad()
-    def append(self, *, state, next_state, episode, step, fallen, timeout, frame, **fields):
-        row = dict(state=state, next_state=next_state, episode=episode,
-                   step=step, fallen=fallen, timeout=timeout, frame=frame, **fields)
+    def append(
+        self, *, state, next_state, episode, step, fallen, timeout, frame, **fields
+    ):
+        row = dict(
+            state=state,
+            next_state=next_state,
+            episode=episode,
+            step=step,
+            fallen=fallen,
+            timeout=timeout,
+            frame=frame,
+            **fields,
+        )
         if self.data and self.data.keys() != row.keys():
             raise ValueError("Replay schema changed")
         for key, value in row.items():
             if value.device != self.device or value.shape[0] != self.num_envs:
                 raise ValueError(f"Invalid batch for {key}")
-            if self.data and (value.shape != self.data[key].shape[1:]
-                              or value.dtype != self.data[key].dtype):
+            if self.data and (
+                value.shape != self.data[key].shape[1:]
+                or value.dtype != self.data[key].dtype
+            ):
                 raise ValueError(f"Invalid schema for {key}")
-        for v, dtype in ((episode, torch.long), (step, torch.long),
-                         (fallen, torch.bool), (timeout, torch.bool)):
+        for v, dtype in (
+            (episode, torch.long),
+            (step, torch.long),
+            (fallen, torch.bool),
+            (timeout, torch.bool),
+        ):
             if v.shape != (self.num_envs,) or v.dtype != dtype:
                 raise ValueError("Invalid episode metadata")
         if state.shape != (self.num_envs, 71) or next_state.shape != state.shape:
@@ -45,7 +61,9 @@ class OnlineReplay:
         if not valid.all():
             raise ValueError("Discontinuous transition or ambiguous termination")
         if not self.data:
-            self.data = {k: v.new_empty((self.capacity, *v.shape)) for k, v in row.items()}
+            self.data = {
+                k: v.new_empty((self.capacity, *v.shape)) for k, v in row.items()
+            }
         slot = self.count % self.capacity
         for key, value in row.items():
             self.data[key][slot].copy_(value)
@@ -61,8 +79,11 @@ class OnlineReplay:
         first = start % self.capacity
         last = (start + HORIZON - 1) % self.capacity
         age = self.data["step"][first, env].clamp(max=HISTORY - 1)
-        return ((start - age >= self.oldest) & (start + HORIZON <= self.count)
-                & (self.data["episode"][first, env] == self.data["episode"][last, env]))
+        return (
+            (start - age >= self.oldest)
+            & (start + HORIZON <= self.count)
+            & (self.data["episode"][first, env] == self.data["episode"][last, env])
+        )
 
     @torch.no_grad()
     def sample(self, batch_size, *, generator=None):
@@ -115,13 +136,20 @@ class OnlineReplay:
         indexed = expected % self.capacity
         if not (self.generation[indexed] == expected).all():
             raise RuntimeError("Stale slot")
-        out = {k: v[slots, rows] for k, v in self.data.items()
-               if k not in ("next_state", "frame")}
+        out = {
+            k: v[slots, rows]
+            for k, v in self.data.items()
+            if k not in ("next_state", "frame")
+        }
         terminal = self.data["next_state"][slots[:, -1], env]
         out["state"] = torch.cat((out["state"], terminal[:, None]), 1)
         history = self.data["frame"][past, rows]
-        out.update(history=history.masked_fill(~mask[..., None], 0),
-                   history_mask=mask, env=env, start=start)
+        out.update(
+            history=history.masked_fill(~mask[..., None], 0),
+            history_mask=mask,
+            env=env,
+            start=start,
+        )
         if not (self.generation[indexed] == expected).all():
             raise RuntimeError("Replay changed during read")
         return out

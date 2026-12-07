@@ -20,16 +20,29 @@ def proprioception(state, default, previous):
 
     gravity = torch.zeros_like(xyz)
     gravity[:, 2] = -1
-    return torch.cat((local(gravity), local(state[:, 36:39]), state[:, 39:42],
-                      state[:, 7:36] - default, state[:, 42:], previous), -1)
+    return torch.cat(
+        (
+            local(gravity),
+            local(state[:, 36:39]),
+            state[:, 39:42],
+            state[:, 7:36] - default,
+            state[:, 42:],
+            previous,
+        ),
+        -1,
+    )
 
 
 class ColdActor(nn.Module):
     def __init__(self):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(HISTORY * (FRAME + 1) + 3, 512), nn.ELU(),
-            nn.Linear(512, 256), nn.ELU(), nn.Linear(256, 128), nn.ELU(),
+            nn.Linear(HISTORY * (FRAME + 1) + 3, 512),
+            nn.ELU(),
+            nn.Linear(512, 256),
+            nn.ELU(),
+            nn.Linear(256, 128),
+            nn.ELU(),
             nn.Linear(128, 29),
         )
 
@@ -67,7 +80,9 @@ class Collector:
             mask = e.steps[:, None] >= self.lag
             eps = torch.randn(e.ctrl.shape, device=e.device, generator=self.generator)
             action = self.actor(self.history, mask, self.command, eps)
-            noise = torch.empty_like(action).uniform_(-0.02, 0.02, generator=self.generator)
+            noise = torch.empty_like(action).uniform_(
+                -0.02, 0.02, generator=self.generator
+            )
             raw = action + noise
             requested = e.joints.default + 0.25 * raw
             successor, target, fallen, timeout = e.step(raw)
@@ -77,15 +92,33 @@ class Collector:
             for load in e.loads.unbind(1):
                 self.active = torch.where(self.active, load > 10, load >= 35)
             self.replay.append(
-                state=state, next_state=successor, episode=e.episode, step=e.steps - 1,
-                fallen=fallen, timeout=timeout, frame=frame, command=self.command,
-                previous=previous, action=action, noise=noise, requested=requested,
-                target=target, policy_version=torch.full_like(e.steps, policy_version),
-                load=e.loads, impulse=e.loads.sum(1) * SIM_DT,
-                contact=before, next_contact=self.active,
+                state=state,
+                next_state=successor,
+                episode=e.episode,
+                step=e.steps - 1,
+                fallen=fallen,
+                timeout=timeout,
+                frame=frame,
+                command=self.command,
+                previous=previous,
+                action=action,
+                noise=noise,
+                requested=requested,
+                target=target,
+                policy_version=torch.full_like(e.steps, policy_version),
+                load=e.loads,
+                impulse=e.loads.sum(1) * SIM_DT,
+                contact=before,
+                next_contact=self.active,
             )
-            stats += torch.stack((fallen.sum(), timeout.sum(), (requested != target).sum(),
-                                  self.active.sum()))
+            stats += torch.stack(
+                (
+                    fallen.sum(),
+                    timeout.sum(),
+                    (requested != target).sum(),
+                    self.active.sum(),
+                )
+            )
             ids = (fallen | timeout).nonzero().flatten()
             if ids.numel():
                 e.reset(ids)
