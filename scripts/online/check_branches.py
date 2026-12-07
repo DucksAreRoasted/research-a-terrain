@@ -21,7 +21,7 @@ DIRECTIONS = 4
 BRANCHES = 1 + 2 * DIRECTIONS
 
 
-def run(model, actor, env, geo, prefix, speed, scale):
+def run(model, actor, env, geo, prefix, speed, scale, horizons):
     env.reset()
     n = env.num_envs
     command = env.qpos.new_zeros(n, 3)
@@ -57,23 +57,28 @@ def run(model, actor, env, geo, prefix, speed, scale):
     previous_model = previous
     actions = []
     results = []
-    for t in range(8):
+    live = torch.ones_like(env.steps, dtype=torch.bool)
+    predicted_live = live.clone()
+    for t in range(max(horizons)):
         base = nominal()
         direction = torch.randn(STARTS, DIRECTIONS, 29, device=env.device) * scale
         offsets = torch.cat(
             [torch.zeros_like(direction[:, :1]), direction, -direction], 1
         )
         initial, previous, fall, _ = env.step(base + offsets.flatten(0, 1))
-        if fall.any():
-            raise RuntimeError("Branch reached a terminal state")
-        truth += reward(unpack(initial), command)
+        truth += live * (reward(unpack(initial), command) - 2 * fall.float())
+        live = live & ~fall
         target = previous.detach().requires_grad_()
         actions.append(target)
         features = geo.features(state, target, previous_model)
         state = advance(state, model(features)[:, :70])
         previous_model = target
-        forecast = forecast + reward(state, command)
-        if t + 1 not in (1, 4, 8):
+        failed = (state[0][:, 2] < 0.5) | (state[1][:, 2, 2] < 0.65)
+        forecast = forecast + predicted_live * (
+            reward(state, command) - 2 * failed.float()
+        )
+        predicted_live = predicted_live & ~failed
+        if t + 1 not in horizons:
             continue
 
         def diff(x):
@@ -98,6 +103,13 @@ def run(model, actor, env, geo, prefix, speed, scale):
         results.append(
             {
                 "prefix": prefix,
+                "falls": (~live).sum().item(),
+                "predicted_falls": (~predicted_live).sum().item(),
+                "pelvis_m": (state[0] - initial[:, :3]).norm(dim=-1).mean().item(),
+                "velocity_m_s": (state[3] - initial[:, 36:39])
+                .norm(dim=-1)
+                .mean()
+                .item(),
                 "speed": speed,
                 "horizon": t + 1,
                 "scale": scale,
@@ -115,7 +127,9 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--seed", type=int, default=1903)
     p.add_argument("--scale", type=float, default=0.05)
+    p.add_argument("--horizon", type=int, choices=(8, 16, 32), default=8)
     args = p.parse_args()
+    horizons = [h for h in (1, 4, 8, 16, 32) if h <= args.horizon]
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     torch.manual_seed(args.seed)
     env = FlatG1(STARTS * BRANCHES)
@@ -127,10 +141,12 @@ def main():
     rows = []
     for speed in (0.0, 0.2):
         for prefix in (5, 20, 40):
-            rows.extend(run(model, actor, env, geo, prefix, speed, args.scale))
+            rows.extend(
+                run(model, actor, env, geo, prefix, speed, args.scale, horizons)
+            )
     for row in rows:
         print(json.dumps(row))
-    for h in (1, 4, 8):
+    for h in horizons:
         subset = [r for r in rows if r["horizon"] == h]
         print(
             json.dumps(
