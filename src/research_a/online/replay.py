@@ -81,23 +81,26 @@ class OnlineReplay:
     def oldest(self):
         return max(0, self.count - self.capacity)
 
-    def _eligible(self, start, env):
+    def _eligible(self, start, env, horizon):
         # append enforces monotone episodes and consecutive steps in each world.
         first = start % self.capacity
-        last = (start + HORIZON - 1) % self.capacity
+        last = (start + horizon - 1) % self.capacity
         age = self.data["step"][first, env].clamp(max=HISTORY - 1)
         return (
             (start - age >= self.oldest)
-            & (start + HORIZON <= self.count)
+            & (start + horizon <= self.count)
             & (self.data["episode"][first, env] == self.data["episode"][last, env])
         )
 
     @torch.no_grad()
-    def sample(self, batch_size, *, generator=None):
+    def sample(self, batch_size, *, generator=None, starts_only=False):
         """Uniform with replacement. None means no complete eligible window."""
         if batch_size < 1:
             raise ValueError("Empty batch")
-        n = self.count - self.oldest - HORIZON + 1
+        # Policy starts depend only on available history, including immediately
+        # before a fall or at the newest slot, regardless of logged future length.
+        horizon = 1 if starts_only else HORIZON
+        n = self.count - self.oldest - horizon + 1
         if n <= 0:
             return None
 
@@ -108,20 +111,20 @@ class OnlineReplay:
         ids = rand(n * self.num_envs, 2 * batch_size)
         starts = ids // self.num_envs + self.oldest
         envs = ids % self.num_envs
-        keep = self._eligible(starts, envs).nonzero().flatten()
+        keep = self._eligible(starts, envs, horizon).nonzero().flatten()
         if keep.numel() >= batch_size:
             pick = keep[:batch_size]
-            return self.read(starts[pick], envs[pick])
+            return self.read(starts[pick], envs[pick], starts_only=starts_only)
         t = torch.arange(n, device=self.device)[:, None] + self.oldest
         e = torch.arange(self.num_envs, device=self.device)
-        candidates = self._eligible(t, e).nonzero()
+        candidates = self._eligible(t, e, horizon).nonzero()
         if not candidates.numel():
             return None
         offset, env = candidates[rand(len(candidates), batch_size)].unbind(1)
-        return self.read(offset + self.oldest, env)
+        return self.read(offset + self.oldest, env, starts_only=starts_only)
 
     @torch.no_grad()
-    def read(self, start, env):
+    def read(self, start, env, *, starts_only=False):
         """Absolute ticks, never physical slot indices. Only the last step may end."""
         if start.ndim != 1 or start.shape != env.shape or not start.numel():
             raise ValueError("Expected paired tick and world vectors")
@@ -129,9 +132,10 @@ class OnlineReplay:
             raise ValueError("Expected device-local int64 indices")
         if not self.data or not ((env >= 0) & (env < self.num_envs)).all():
             raise ValueError("Empty replay or invalid world")
-        if not self._eligible(start, env).all():
+        horizon = 1 if starts_only else HORIZON
+        if not self._eligible(start, env, horizon).all():
             raise ValueError("Overwritten history, reset or incomplete window")
-        ticks = start[:, None] + torch.arange(HORIZON, device=self.device)
+        ticks = start[:, None] + torch.arange(horizon, device=self.device)
         slots = ticks % self.capacity
         rows = env[:, None]
         age = self.data["step"][slots[:, 0], env]
@@ -143,13 +147,16 @@ class OnlineReplay:
         indexed = expected % self.capacity
         if not (self.generation[indexed] == expected).all():
             raise RuntimeError("Stale slot")
-        out = {
-            k: v[slots, rows]
-            for k, v in self.data.items()
-            if k not in ("next_state", "frame")
-        }
-        terminal = self.data["next_state"][slots[:, -1], env]
-        out["state"] = torch.cat((out["state"], terminal[:, None]), 1)
+        if starts_only:
+            out = {k: self.data[k][slots, rows] for k in ("state", "previous")}
+        else:
+            out = {
+                k: v[slots, rows]
+                for k, v in self.data.items()
+                if k not in ("next_state", "frame")
+            }
+            terminal = self.data["next_state"][slots[:, -1], env]
+            out["state"] = torch.cat((out["state"], terminal[:, None]), 1)
         history = self.data["frame"][past, rows]
         out.update(
             history=history.masked_fill(~mask[..., None], 0),

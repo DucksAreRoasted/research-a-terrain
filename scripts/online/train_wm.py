@@ -247,7 +247,7 @@ def main():
                 "falls": stats[0].item(),
             }
             if active:
-                starts = c.replay.sample(batch, generator=rng)
+                starts = c.replay.sample(batch, generator=rng, starts_only=True)
                 command = c.command[starts["env"]]
                 row.update(policy.update(model, geo, starts, command))
                 row.update(

@@ -29,6 +29,7 @@ class ReplayTest(unittest.TestCase):
             timeout=end & torch.tensor([False, True]),
             frame=state[:, :1].expand(-1, 96).requires_grad_(),
             target=state[:, :29].requires_grad_(),
+            previous=state[:, :29] - 1,
         )
 
     def read(self, t, e=0):
@@ -74,6 +75,18 @@ class ReplayTest(unittest.TestCase):
         self.assertFalse(b["fallen"].any())
         self.assertRaises(ValueError, self.write, 10, (5, 8))
         self.assertEqual(self.pool.count, 9)
+
+    def test_imagination_does_not_require_survival(self):
+        for t in range(5):
+            self.write(t, (5, 5))
+        self.assertIsNone(self.pool.sample(4))
+        b = self.pool.read(torch.tensor([4]), torch.tensor([0]), starts_only=True)
+        self.assertEqual(b["state"].shape, (1, 1, 71))
+        self.assertEqual(b["history"][0, :, 0].tolist(), [0, 1, 2, 3, 4])
+        self.assertEqual(
+            set(b), {"env", "start", "state", "previous", "history", "history_mask"}
+        )
+        self.assertIsNotNone(self.pool.sample(8, starts_only=True))
 
     def test_no_future_in_history(self):
         for t in range(12):
