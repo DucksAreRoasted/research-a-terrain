@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+results/
+
+.ruff_cache/
+.pytest_cache/
+.env
+.env.*
+*.pem
+*.key
+*.log
+*.mp4
+validation/stone_footholds/*.csv
