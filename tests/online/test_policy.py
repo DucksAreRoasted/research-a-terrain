@@ -163,9 +163,23 @@ class PolicyTests(unittest.TestCase):
             "history_mask": torch.ones(5, 5, dtype=torch.bool),
         }
         command = torch.zeros(5, 3)
+        p.horizon = 32
+        restored = Policy(ColdActor(), self.joints)
+        restored.load_state_dict(p.state_dict())
+        self.assertEqual(restored.horizon, 32)
         loss, x, y, _, _, _ = imagine(
-            p.actor, p.critic, net, self.geo, self.joints, p.mirror, b, command, 1.0
+            p.actor,
+            p.critic,
+            net,
+            self.geo,
+            self.joints,
+            p.mirror,
+            b,
+            command,
+            1.0,
+            horizon=restored.horizon,
         )
+        self.assertEqual(y.shape, (32, 5))
         self.assertFalse(x.requires_grad or y.requires_grad)
         loss.backward()
         self.assertTrue(

@@ -51,6 +51,13 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
     prev = e.joints.from_controls(e.ctrl)
     state = e.state()
     feet = geo.feet(unpack(state))[0]
+    initial_x = state[:, 0].clone()
+    forward_m = torch.zeros_like(initial_x)
+    last_foot = torch.full_like(e.steps, -1)
+    alternations = torch.zeros_like(e.steps)
+    air_steps = torch.zeros_like(feet[:, :, 0], dtype=torch.long)
+    seen_contact = torch.zeros_like(air_steps, dtype=torch.bool)
+    last_support_x = feet[:, :, 0].clone()
     alive = torch.ones_like(e.steps, dtype=torch.bool)
     sums = e.qpos.new_zeros(e.num_envs, 6)
     terminal = e.qpos.new_zeros(e.num_envs, 3)
@@ -76,6 +83,19 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
         err = (vel - command[:, :2].repeat(len(modes), 1)).norm(dim=1)
         current = geo.feet(s)[0]
         contact = e.loads[:, -1] > 35
+        # Require a previous stance and 60 ms off the ground. Exclude
+        # simultaneous landings and the terminal control frame.
+        valid = alive & ~fall
+        forward_m = torch.where(valid, state[:, 0] - initial_x, forward_m)
+        landed = contact & seen_contact & (air_steps >= 3)
+        advanced = current[:, :, 0] - last_support_x > 0.02
+        single = valid & (landed.sum(1) == 1) & (landed & advanced).any(1)
+        side = landed[:, 1].long()
+        alternations += single & (last_foot >= 0) & (last_foot != side)
+        last_foot = torch.where(single, side, last_foot)
+        last_support_x = torch.where(contact, current[:, :, 0], last_support_x)
+        air_steps = torch.where(contact, 0, air_steps + 1)
+        seen_contact |= contact
         slip = (current - feet)[:, :, :2].norm(dim=-1) / CONTROL_DT
         power = (torque * s[-1]).abs().sum(1)
         sums += (
@@ -119,6 +139,9 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
                 "fall_pitch_sin": pitch_sin if falls else None,
                 "fall_vx": end_vx if falls else None,
                 "duration_s": steps * CONTROL_DT / REPEATS,
+                "forward_m": forward_m[ids].mean().item(),
+                "alternating_landings": alternations[ids].float().mean().item(),
+                "episodes_with_alternation": (alternations[ids] > 0).sum().item(),
                 "velocity_error": err / steps,
                 "vx": vx / steps,
                 "command_action_mae": response[ids].sum().item() / steps,
