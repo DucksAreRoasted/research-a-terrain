@@ -60,6 +60,7 @@ def diagnose(path):
                 b,
                 cmd,
                 scale,
+                horizon=p.horizon,
                 balance_weight=p.balance_weight,
                 paired_weight=p.paired_weight,
                 absolute_pair=p.absolute_pair,
@@ -89,6 +90,7 @@ def diagnose(path):
     result = torch.stack(results)
     row.update(
         iteration=s["iteration"],
+        policy_horizon=p.horizon,
         batches=len(results),
         batch=512,
         guarded_opposite_batches=(result[:, 4] < 0).sum().item(),

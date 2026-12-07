@@ -162,6 +162,12 @@ def main():
     )
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument(
+        "--policy-horizon",
+        type=int,
+        choices=(8, 16, 32),
+        help="Imagined steps per policy rollout, inherited on resume",
+    )
+    p.add_argument(
         "--balance-weight",
         type=float,
         help="Actor terminal drift penalty, inherited on resume",
@@ -178,6 +184,8 @@ def main():
         help="Constrain absolute speeds in paired rollouts, inherited on resume",
     )
     args = p.parse_args()
+    if args.policy_horizon and not args.policy:
+        p.error("--policy-horizon requires --policy")
     if args.absolute_pair and not args.policy:
         p.error("--absolute-pair requires --policy")
     for weight in (args.balance_weight, args.paired_weight):
@@ -228,6 +236,8 @@ def main():
     if args.paired_weight is not None:
         policy.paired_weight = args.paired_weight
     if policy is not None:
+        if args.policy_horizon:
+            policy.horizon = args.policy_horizon
         if args.absolute_pair and not policy.paired_weight:
             p.error("--absolute-pair requires a positive paired weight")
         if args.absolute_pair is not None:
@@ -253,6 +263,7 @@ def main():
                 "gpu": torch.cuda.get_device_name(),
                 "torch_version": str(torch.__version__),
                 "start": iteration,
+                "policy_horizon": policy.horizon if policy else None,
                 "balance_weight": policy.balance_weight if policy else 0.0,
                 "paired_weight": policy.paired_weight if policy else 0.0,
                 "absolute_pair": policy.absolute_pair if policy else False,

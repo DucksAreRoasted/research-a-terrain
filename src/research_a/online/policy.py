@@ -116,6 +116,7 @@ def imagine(
     command,
     bootstrap,
     *,
+    horizon=HORIZON,
     balance_weight=0.0,
     paired_weight=0.0,
     absolute_pair=False,
@@ -137,7 +138,7 @@ def imagine(
     speeds = []
     rewards, alive, inputs, logps, mirrors = [], [], [], [], []
     with frozen(model), frozen(critic):
-        for _ in range(HORIZON):
+        for _ in range(horizon):
             inputs.append(torch.cat((history.flatten(1), mask.float(), command), 1))
             mean = actor.mean(history, mask, command)
             if paired_weight:
@@ -196,7 +197,7 @@ def imagine(
         lr_loss = -(weights * adv * torch.stack(logps)).mean()
         symmetry = (weights * torch.stack(mirrors)).mean()
         loss = -g.mean() + 0.1 * lr_loss + 2 * symmetry
-        terminal_weight = weights[-1] * alive[-1].detach() * (0.99**HORIZON)
+        terminal_weight = weights[-1] * alive[-1].detach() * (0.99**horizon)
         if paired_weight:
             slow, fast = torch.stack(speeds).mean(0).chunk(2)
             support = torch.minimum(*terminal_weight.chunk(2))
@@ -255,6 +256,7 @@ class Policy:
         self.joints = joints
         self.updates = 0
         self.calibration_steps = 0
+        self.horizon = HORIZON
         self.bootstrap = 0.0
         self.balance_weight = 0.0
         self.paired_weight = 0.0
@@ -274,6 +276,7 @@ class Policy:
             b,
             command,
             bootstrap,
+            horizon=self.horizon,
             balance_weight=self.balance_weight,
             paired_weight=self.paired_weight,
             absolute_pair=self.absolute_pair,
@@ -319,6 +322,8 @@ class Policy:
         self.updates += 1
         return {
             "actor_loss": loss.item(),
+            "imagined_steps": len(y),
+            "imagined_starts": y.shape[1],
             "balance_weight": self.balance_weight,
             "paired_weight": self.paired_weight,
             "absolute_pair": self.absolute_pair,
@@ -334,6 +339,7 @@ class Policy:
     def state_dict(self):
         return {
             "bootstrap": self.bootstrap,
+            "horizon": self.horizon,
             "balance_weight": self.balance_weight,
             "paired_weight": self.paired_weight,
             "absolute_pair": self.absolute_pair,
@@ -350,6 +356,7 @@ class Policy:
             o.load_state_dict(st)
         self.updates = s["updates"]
         self.bootstrap = s.get("bootstrap", 0.0)
+        self.horizon = s.get("horizon", HORIZON)
         self.balance_weight = s.get("balance_weight", 0.0)
         self.paired_weight = s.get("paired_weight", 0.0)
         self.absolute_pair = s.get("absolute_pair", False)
