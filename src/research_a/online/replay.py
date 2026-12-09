@@ -148,7 +148,11 @@ class OnlineReplay:
         if not (self.generation[indexed] == expected).all():
             raise RuntimeError("Stale slot")
         if starts_only:
-            out = {k: self.data[k][slots, rows] for k in ("state", "previous")}
+            out = {
+                k: self.data[k][slots, rows]
+                for k in ("state", "previous", "contact")
+                if k in self.data
+            }
         else:
             out = {
                 k: v[slots, rows]

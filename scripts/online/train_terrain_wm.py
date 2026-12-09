@@ -14,6 +14,7 @@ from torch import nn
 from research_a.models.rollout import heading, unpack
 from research_a.online.collector import Collector, proprioception
 from research_a.online.course_depth import CourseDepth
+from research_a.online.course_reward import TerrainReward, touchdown_event
 from research_a.online.dynamics import dynamics_step, new_model, training_losses, update
 from research_a.online.gpu_course_depth import FixedImaginedDepth, GpuCourseDepth
 from research_a.online.low_step import StepActor
@@ -31,7 +32,7 @@ from research_a.online.terrain_course import (
 from research_a.terrains.geometry import KINDS
 
 
-def course_reward(geo, state, following, force, target, previous, correction):
+def course_survival(geo, following):
     p, r, _, velocity, motion, _ = following
     cross_track = geo.terrain.lateral(p[:, 1])
     height, supported = geo.terrain.query(p[:, :2])
@@ -39,6 +40,15 @@ def course_reward(geo, state, following, force, target, previous, correction):
     survival = (60 * (clearance - 0.43)).sigmoid() * (
         40 * (r[:, 2, 2] - 0.65)
     ).sigmoid()
+    inside = (25 * (HALF_WIDTH - cross_track.abs())).sigmoid()
+    return survival * inside
+
+
+def course_reward(geo, state, following, force, target, previous, correction):
+    """Legacy course objective for reproducing prior diagnostics."""
+    p, r, _, velocity, motion, _ = following
+    cross_track = geo.terrain.lateral(p[:, 1])
+    survival = course_survival(geo, following)
     speed_error = (velocity[:, :2] - geo.nominal[:2]).square().sum(1)
     progress = (p[:, 0] - state[0][:, 0]).clamp(-0.05, 0.05)
     torso = heading(r)
@@ -56,8 +66,7 @@ def course_reward(geo, state, following, force, target, previous, correction):
         - impact
         - 0.25 * smooth
     )
-    inside = (25 * (HALF_WIDTH - cross_track.abs())).sigmoid()
-    return 0.02 * score - 0.4 * (1 - survival * inside), survival * inside
+    return 0.02 * score - 0.4 * (1 - survival), survival
 
 
 def observation(actor, geo, state, history, mask, terrain=None):
@@ -76,11 +85,10 @@ def imagined_step(
     mean = actor.mean(history, mask, command, terrain)
     action = actor.transform(mean + actor.imag_noise * noise).clamp(-10, 10)
     target = joints.targets(action)
-    following, _, force = dynamics_step(wm, geo, state, target, previous)
-    reward, survival = course_reward(
-        geo, state, following, force, target, previous, command
-    )
-    residual = actor.terrain_residual(terrain)
+    following, prediction, force = dynamics_step(wm, geo, state, target, previous, with_force=True)
+    contact = prediction[:, 70:72].sigmoid()
+    reward, missing = geo.reward.score(following, command, contact, target, previous, force)
+    survival = course_survival(geo, following)
     next_history = torch.cat(
         (history[:, 1:], frame(following, joints.default, target)[:, None]), 1
     )
@@ -92,9 +100,11 @@ def imagined_step(
         next_mask,
         value,
         features,
-        reward - 0.002 * residual.square().mean(1),
+        reward,
         survival,
         terrain,
+        contact,
+        missing,
     )
 
 
@@ -114,12 +124,15 @@ def imagined_loss(
     previous = batch["previous"][:, 0]
     history, mask = batch["history"], batch["history_mask"]
     rewards, alive, values, recorded, symmetry = [], [], [], [], []
+    before = batch["contact"][:, 0]
+    events = []
     for _ in range(horizon):
         terrain = depth(state) if depth is not None else None
         noise = torch.randn(
             (len(history), 29), device=history.device, dtype=history.dtype
         )
-        state, previous, history, mask, value, features, reward, survival, terrain = (
+        inputs = history.detach(), mask, geo.command(state).detach()
+        state, previous, history, mask, value, features, reward, survival, terrain, contact, missing = (
             step(
                 actor,
                 critic,
@@ -138,29 +151,23 @@ def imagined_loss(
         recorded.append(features.detach())
         rewards.append(reward)
         alive.append(survival)
-        symmetry.append(terrain.detach())
+        symmetry.append((*inputs, terrain.detach()))
+        events.append(touchdown_event(before, contact, missing))
+        before = contact.detach()
 
     terrain = depth(state) if depth is not None else None
     values.append(
         critic(observation(actor, geo, state, history, mask, terrain)[2]).squeeze(-1)
     )
-    total, labels = flat_returns(rewards, alive, values)
-    terrain = torch.stack(symmetry).flatten(0, 1)
-    sampled = torch.randint(
-        len(terrain), (min(len(terrain), 4096),), device=terrain.device
-    )
-    terrain = terrain[sampled]
+    total, labels = flat_returns(rewards, alive, values, events)
+    h, mask, cmd, terrain = [torch.cat(xs) for xs in zip(*symmetry, strict=True)]
+    ids = torch.randint(len(h), (min(len(h), 4096),), device=h.device)
+    h, mask, cmd, terrain = h[ids], mask[ids], cmd[ids], terrain[ids]
     flipped = terrain.reshape(-1, 2, 7, 5).flip(-1).flatten(1)
-    mirror_loss = (
-        (
-            actor.terrain_residual(flipped)
-            - mirror.action(actor.terrain_residual(terrain))
-        )
-        .square()
-        .mean()
-    )
-    loss = -total.mean() + 0.1 * mirror_loss
-    return loss, torch.stack(recorded).flatten(0, 1), labels.flatten()
+    original = actor.mean(h, mask, cmd, terrain)
+    mirrored = actor.mean(mirror.observations(h), mask, cmd * mirror.command, flipped)
+    loss = -total.mean() + 2.0 * (mirrored - mirror.action(original)).square().mean()
+    return loss, torch.stack(recorded).flatten(0, 1), labels.flatten(), torch.stack(events).float().mean()
 
 
 class CourseActorGraph:
@@ -173,7 +180,7 @@ class CourseActorGraph:
         self.warmups = 0
         self.batch = {
             key: torch.empty_like(batch[key])
-            for key in ("state", "previous", "history", "history_mask")
+            for key in ("state", "previous", "history", "history_mask", "contact")
         }
         self.prefix = {
             key: torch.empty_like(getattr(depth, key))
@@ -219,12 +226,12 @@ class CourseActorGraph:
         else:
             self.graph.replay()
             outputs = self.outputs
-        loss, features, labels, valid, exposures = outputs
+        loss, features, labels, event_rate, valid, exposures = outputs
         depth.sensor.valid += valid
         depth.sensor.total += (self.horizon + 1) * len(initial) * 35
         depth.sensor.imagined_exposures += int(exposures)
         depth.sensor.paired_starts += len(initial)
-        return loss, features, labels
+        return loss, features, labels, event_rate
 
 
 class Imagination:
@@ -242,9 +249,7 @@ class Imagination:
         ).to(joints.default.device)
         nn.init.zeros_(self.critic[-1].weight)
         nn.init.zeros_(self.critic[-1].bias)
-        self.actor_opt = torch.optim.Adam(
-            actor.terrain_residual.parameters(), lr=args.actor_lr
-        )
+        self.actor_opts = tgi_optimizers(actor, "actor", args.actor_lr)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=args.critic_lr)
         self.critic_epochs = args.critic_epochs
         self.actor_backend = args.actor_backend
@@ -277,27 +282,29 @@ class Imagination:
                 batch, depth, horizon, self.joints.default.device
             )
         if self.graph is None or self.graph.graph is None:
-            self.actor_opt.zero_grad(set_to_none=True)
+            for opt in self.actor_opts:
+                opt.zero_grad(set_to_none=True)
         with frozen(self.wm), frozen(self.critic):
             if self.graph is None:
-                loss, features, labels = self.loss(batch, horizon, depth)
+                loss, features, labels, event_rate = self.loss(batch, horizon, depth)
             else:
-                loss, features, labels = self.graph.run(self, batch, depth)
+                loss, features, labels, event_rate = self.graph.run(self, batch, depth)
             if not torch.isfinite(loss):
                 raise FloatingPointError("Nonfinite course imagination")
             if self.graph is None:
                 loss.backward()
         actor_grad = nn.utils.clip_grad_norm_(
-            self.actor.terrain_residual.parameters(), 0.5, error_if_nonfinite=True
+            self.actor.parameters(), 1.0, error_if_nonfinite=True
         )
-        self.actor_opt.step()
+        for opt in self.actor_opts:
+            opt.step()
         with torch.no_grad():
             for average, param in zip(
-                self.ema.terrain_residual.parameters(),
-                self.actor.terrain_residual.parameters(),
+                self.ema.parameters(),
+                self.actor.parameters(),
                 strict=True,
             ):
-                average.lerp_(param, 0.04)
+                average.lerp_(param, 0.005)
         for _ in range(self.critic_epochs):
             order = torch.randperm(len(labels), device=labels.device)
             for ids in order.chunk(4):
@@ -313,6 +320,7 @@ class Imagination:
                 )
                 self.critic_opt.step()
         return {
+            "touchdown_event_fraction": event_rate.item(),
             "actor_loss": loss.item(),
             "actor_graph_captured": self.graph is not None
             and self.graph.graph is not None,
@@ -340,6 +348,7 @@ def evaluate(
             len(KINDS) * repeats, config, atlas, max_steps=max_steps, seed=seed
         )
         geo = CourseGeometry(e.model, e.device, e.surface)
+        reward_fn = TerrainReward(geo, e.joints) if actor.fused else None
         sensor_type = GpuCourseDepth if pstm_backend == "gpu" else CourseDepth
         sensor = (
             (sensor_type(atlas, e.num_envs, e.device, replay_capacity=0, query_layout=query_layout, fpm_weights=fpm_weights, command=geo.command)
@@ -356,6 +365,7 @@ def evaluate(
         landings = e.steps.clone()
         edge = e.steps.clone()
         coverage = far.new_zeros(len(far))
+        episode_return = torch.zeros_like(coverage)
         for tick in range(max_steps):
             raw = e.state()
             state = unpack(raw)
@@ -372,7 +382,7 @@ def evaluate(
             )
             command, terrain, _ = observation(actor, geo, state, history, mask, terrain)
             mean = actor.mean(history, mask, command, terrain)
-            following, _, failed, terminal = e.step(
+            following, target, failed, terminal = e.step(
                 actor.transform(mean).clamp(-10, 10)
             )
             success |= active & e.passed
@@ -386,6 +396,12 @@ def evaluate(
                 following_contact = torch.where(contacts, load > 10, load >= 35)
                 struck |= ~contacts & following_contact
                 contacts = following_contact
+            if reward_fn is not None:
+                forces = e.foot_forces.mean(1) if e.foot_forces is not None else e.loads.mean(1).unsqueeze(-1)
+                reward, _ = reward_fn.score(
+                    unpack(following), command, contacts.float(), target, prev, forces
+                )
+                episode_return += active * reward
             struck &= active[:, None]
             on_course = (following[:, 0] - e.origins[:, 0] > 1.85)[:, None]
             struck &= on_course
@@ -400,6 +416,7 @@ def evaluate(
             patch_id, cfg = atlas.specs[i % len(KINDS)]
             outcomes.append(
                 dict(
+                    **({"tgi_return": float(episode_return[i])} if reward_fn is not None else {}),
                     patch=patch_id,
                     kind=cfg.kind,
                     difficulty=cfg.difficulty,
@@ -431,7 +448,7 @@ def main():
     parser.add_argument("--horizon-stage-rounds", type=int, default=50)
     parser.add_argument("--steps", type=int, default=5)
     parser.add_argument("--wm-lr", type=float, default=1e-4)
-    parser.add_argument("--actor-lr", type=float, default=3e-4)
+    parser.add_argument("--actor-lr", type=float, default=2e-4)
     parser.add_argument("--critic-lr", type=float, default=3e-4)
     parser.add_argument("--train-rows", type=int, nargs="+", default=[0, 2, 4])
     parser.add_argument("--variants", type=int, choices=(1, 2), default=1)
@@ -534,28 +551,26 @@ def main():
         seed=args.seed,
     )
     geo = CourseGeometry(env.model, env.device, env.surface)
+    geo.reward = TerrainReward(geo, env.joints)
+    weights = dict(checkpoint["ema"] if course_source else checkpoint["policy"]["ema"])
+    keep_skip = "terrain_residual.weight" in weights and not args.reset_terrain_heads
+    config = dict(config, course_fused_actor=True, course_legacy_skip=keep_skip)
     actor = StepActor(config).to(env.device)
-    weights = checkpoint["ema"] if course_source else checkpoint["policy"]["ema"]
-    incompatible = actor.load_state_dict(weights, strict=course_source)
-    if (
-        incompatible.missing_keys
-        != (
-            []
-            if course_source
-            else ["terrain_residual.weight", "terrain_residual.bias"]
-        )
-        or incompatible.unexpected_keys
-    ):
-        raise ValueError(f"Incompatible E6 actor weights: {incompatible}")
-    if args.reset_terrain_heads:
-        nn.init.zeros_(actor.terrain_residual.weight)
-        nn.init.zeros_(actor.terrain_residual.bias)
-    actor.net.requires_grad_(False)
+    old = weights["net.0.weight"]
+    if old.shape[1] == actor.net[0].in_features - 70:
+        weights["net.0.weight"] = nn.functional.pad(old, (0, 70))
+    elif args.reset_terrain_heads:
+        weights["net.0.weight"] = old.clone()
+        weights["net.0.weight"][:, -70:] = 0
+    if not keep_skip:
+        weights.pop("terrain_residual.weight", None)
+        weights.pop("terrain_residual.bias", None)
+    actor.load_state_dict(weights)
     model = new_model(env.device, config)
     model.load_state_dict(checkpoint["model"])
     wm_opts = tgi_optimizers(model, "world", args.wm_lr)
     policy = Imagination(actor, model, geo, env.joints, args)
-    if course_source and not args.reset_terrain_heads:
+    if course_source and checkpoint["config"].get("course_fused_actor") and not args.reset_terrain_heads:
         policy.critic.load_state_dict(checkpoint["critic"])
     depth = None
     if args.actor_observation == "pstm":
@@ -693,7 +708,7 @@ def main():
                         ema=policy.ema.state_dict(),
                         critic=policy.critic.state_dict(),
                         wm_optimizers=[opt.state_dict() for opt in wm_opts],
-                        actor_optimizer=policy.actor_opt.state_dict(),
+                        actor_optimizers=[opt.state_dict() for opt in policy.actor_opts],
                         critic_optimizer=policy.critic_opt.state_dict(),
                     ),
                     temporary,

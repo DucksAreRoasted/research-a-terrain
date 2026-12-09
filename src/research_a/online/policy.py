@@ -67,11 +67,13 @@ def frame(state, default, target):
     return torch.cat((-r[:, 2, :], mv(r.mT, v), w, q - default, dq, target), 1)
 
 
-def flat_returns(rewards, survival, values):
+def flat_returns(rewards, survival, values, events=None):
     g = values[-1]
     returns = []
-    for r, alive in zip(reversed(rewards), reversed(survival), strict=True):
-        g = r + 0.99 * alive * g
+    for t in reversed(range(len(rewards))):
+        if events is not None:
+            g = torch.where(events[t], values[t + 1], g)
+        g = rewards[t] + 0.99 * survival[t] * g
         returns.append(g)
     lam = values[-1].detach()
     targets = []

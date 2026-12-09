@@ -27,7 +27,7 @@ def update_commands(command, heading_target, state, steps, generator):
     command[:, 2] = rate.clamp(-1, 1).masked_fill(heading_target == 0, 0)
 
 
-def foot_terms(command, contact, velocity, gap):
+def foot_terms(command, contact, velocity, gap, unsupported=None, edge=None):
     speed = command[:, :2].norm(dim=1) + command[:, 2].abs()
     left, right = contact.unbind(1)
     gait = left * (1 - right) + right * (1 - left) - 2 * (1 - left) * (1 - right)
@@ -36,7 +36,9 @@ def foot_terms(command, contact, velocity, gap):
     flat = (gap - gap.mean(-1, keepdim=True)).clamp(-0.05, 0.05).square().mean(-1)
     # On infinite flat ground the edge and missing-field terms vanish. The
     # smooth 3 cm height threshold still contributes sigmoid(-3) per stance foot.
-    support = (contact * (3 / (1 + math.exp(3)) + 300 * flat)).sum(1)
+    missing = 1 / (1 + math.exp(3)) if unsupported is None else unsupported
+    edge_cost = 0 if edge is None else 0.5 * edge
+    support = (contact * (3 * missing + edge_cost + 300 * flat)).sum(1)
     return (
         0.25 * gait * (speed > 0.2)
         - (2 * clear + 0.1 * slip) * (speed > 0.05)
@@ -90,10 +92,16 @@ class FlatReward:
         gap = foot[:, :, 2:3] + orient[:, :, 2, :2] @ self.grid.T
         return vel[:, :, :2], gap
 
-    def __call__(self, state, cmd, contact, target, previous, forces=None):
+    def __call__(
+        self, state, cmd, contact, target, previous, forces=None, terrain=None
+    ):
         _, r, q, v, w, dq = state
         body = mv(r.mT, v)
         vel, gap = self.feet(state)
+        unsupported = edge = None
+        if terrain is not None:
+            heights, unsupported, edge = terrain
+            gap = gap - heights
         yaw, roll, pitch = expmap(q[:, 12:15, None] * self.axes).unbind(1)
         gravity = (r @ yaw @ roll @ pitch)[:, 2, :]
         speed = cmd[:, :2].norm(dim=1)
@@ -115,7 +123,7 @@ class FlatReward:
             .square()
             - 20 * gravity[:, 1].square()
             - (w[:, 0] + dq[:, 13]).square()
-            + foot_terms(cmd, contact, vel, gap)
+            + foot_terms(cmd, contact, vel, gap, unsupported, edge)
         )
         if self.impact:
             if forces is None:

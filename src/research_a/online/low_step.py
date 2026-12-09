@@ -121,11 +121,26 @@ class StepActor(ColdActor):
 
     def __init__(self, config):
         super().__init__(config=config)
+        self.fused = config.get("course_fused_actor", False)
+        if self.fused:
+            first = self.net[0]
+            self.net[0] = nn.Linear(first.in_features + 70, first.out_features)
+            if not config.get("course_legacy_skip", False):
+                self.terrain_residual = None
+                return
         self.terrain_residual = nn.Linear(2 * PELVIS_GRID.reshape(-1, 2).shape[0], 29)
         nn.init.zeros_(self.terrain_residual.weight)
         nn.init.zeros_(self.terrain_residual.bias)
 
     def mean(self, history, mask, command, terrain):
+        if self.fused:
+            x = self.norm(history, mask, command)
+            mean = self.net(torch.cat((x, terrain), 1))
+            return (
+                mean
+                if self.terrain_residual is None
+                else mean + self.terrain_residual(terrain)
+            )
         return super().mean(history, mask, command) + self.terrain_residual(terrain)
 
 
