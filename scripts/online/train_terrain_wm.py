@@ -1,0 +1,707 @@
+"""Adapt E6 to the six terrain families with real replay and model imagination."""
+
+import argparse
+import copy
+import gc
+import hashlib
+import json
+from pathlib import Path
+from time import perf_counter
+
+import torch
+from torch import nn
+
+from research_a.models.rollout import heading, unpack
+from research_a.online.collector import Collector, proprioception
+from research_a.online.course_depth import CourseDepth
+from research_a.online.dynamics import dynamics_step, new_model, training_losses, update
+from research_a.online.gpu_course_depth import FixedImaginedDepth, GpuCourseDepth
+from research_a.online.low_step import StepActor
+from research_a.online.optimization import tgi_optimizers
+from research_a.online.policy import Mirror, flat_returns, frame, frozen
+from research_a.online.replay import FRAME, HISTORY
+from research_a.online.terrain_course import (
+    FINISH,
+    HALF_WIDTH,
+    CourseGeometry,
+    TerrainCourse,
+    TerrainG1,
+    course_specs,
+)
+from research_a.terrains.geometry import KINDS
+
+
+def course_reward(geo, state, following, force, target, previous, correction):
+    p, r, _, velocity, motion, _ = following
+    cross_track = geo.terrain.lateral(p[:, 1])
+    height, supported = geo.terrain.query(p[:, :2])
+    clearance = p[:, 2] - torch.where(supported, height, 0)
+    survival = (60 * (clearance - 0.43)).sigmoid() * (
+        40 * (r[:, 2, 2] - 0.65)
+    ).sigmoid()
+    speed_error = (velocity[:, :2] - geo.nominal[:2]).square().sum(1)
+    progress = (p[:, 0] - state[0][:, 0]).clamp(-0.05, 0.05)
+    torso = heading(r)
+    impact = (force.norm(dim=-1) - 450).relu().sum(1) / 200
+    smooth = (target - previous).square().sum(1)
+    score = (
+        2 * (-speed_error / 0.25).exp()
+        + 10 * progress
+        + 0.35 * (r[:, 2, 2] - 0.8)
+        - 3 * (1 - torso[:, 0, 0])
+        - 0.6 * cross_track.square()
+        - 0.1 * (motion[:, 2] - correction[:, 2]).square()
+        - 0.12 * motion[:, :2].square().sum(1)
+        - 0.7 * r[:, 2, 1].square()
+        - impact
+        - 0.25 * smooth
+    )
+    inside = (25 * (HALF_WIDTH - cross_track.abs())).sigmoid()
+    return 0.02 * score - 0.4 * (1 - survival * inside), survival * inside
+
+
+def observation(actor, geo, state, history, mask, terrain=None):
+    command = geo.command(state)
+    if terrain is None:
+        terrain = geo.actor_features(state)
+    features = torch.cat((actor.norm(history, mask, command), terrain), 1)
+    return command, terrain, features
+
+
+def imagined_step(
+    actor, critic, wm, geo, joints, state, history, mask, previous, terrain, noise
+):
+    command, terrain, features = observation(actor, geo, state, history, mask, terrain)
+    value = critic(features).squeeze(-1)
+    mean = actor.mean(history, mask, command, terrain)
+    action = actor.transform(mean + actor.imag_noise * noise).clamp(-10, 10)
+    target = joints.targets(action)
+    following, _, force = dynamics_step(wm, geo, state, target, previous)
+    reward, survival = course_reward(
+        geo, state, following, force, target, previous, command
+    )
+    residual = actor.terrain_residual(terrain)
+    next_history = torch.cat(
+        (history[:, 1:], frame(following, joints.default, target)[:, None]), 1
+    )
+    next_mask = torch.cat((mask[:, 1:], torch.ones_like(mask[:, :1])), 1)
+    return (
+        following,
+        target,
+        next_history,
+        next_mask,
+        value,
+        features,
+        reward - 0.002 * residual.square().mean(1),
+        survival,
+        terrain,
+    )
+
+
+def imagined_loss(
+    actor,
+    critic,
+    wm,
+    geo,
+    joints,
+    mirror,
+    batch,
+    horizon,
+    depth=None,
+    step=imagined_step,
+):
+    state = unpack(batch["state"][:, 0])
+    previous = batch["previous"][:, 0]
+    history, mask = batch["history"], batch["history_mask"]
+    rewards, alive, values, recorded, symmetry = [], [], [], [], []
+    for _ in range(horizon):
+        terrain = depth(state) if depth is not None else None
+        noise = torch.randn(
+            (len(history), 29), device=history.device, dtype=history.dtype
+        )
+        state, previous, history, mask, value, features, reward, survival, terrain = (
+            step(
+                actor,
+                critic,
+                wm,
+                geo,
+                joints,
+                state,
+                history,
+                mask,
+                previous,
+                terrain,
+                noise,
+            )
+        )
+        values.append(value)
+        recorded.append(features.detach())
+        rewards.append(reward)
+        alive.append(survival)
+        symmetry.append(terrain.detach())
+
+    terrain = depth(state) if depth is not None else None
+    values.append(
+        critic(observation(actor, geo, state, history, mask, terrain)[2]).squeeze(-1)
+    )
+    total, labels = flat_returns(rewards, alive, values)
+    terrain = torch.stack(symmetry).flatten(0, 1)
+    sampled = torch.randint(
+        len(terrain), (min(len(terrain), 4096),), device=terrain.device
+    )
+    terrain = terrain[sampled]
+    flipped = terrain.reshape(-1, 2, 7, 5).flip(-1).flatten(1)
+    mirror_loss = (
+        (
+            actor.terrain_residual(flipped)
+            - mirror.action(actor.terrain_residual(terrain))
+        )
+        .square()
+        .mean()
+    )
+    loss = -total.mean() + 0.1 * mirror_loss
+    return loss, torch.stack(recorded).flatten(0, 1), labels.flatten()
+
+
+class CourseActorGraph:
+    """Capture one horizon with live network weights and fresh replay inputs."""
+
+    def __init__(self, batch, depth, horizon, device):
+        self.horizon = horizon
+        self.stream = torch.cuda.Stream(device=device)
+        self.graph = None
+        self.warmups = 0
+        self.batch = {
+            key: torch.empty_like(batch[key])
+            for key in ("state", "previous", "history", "history_mask")
+        }
+        self.prefix = {
+            key: torch.empty_like(getattr(depth, key))
+            for key in ("refs", "stamps", "start", "steps", "scratch")
+        }
+
+    def run(self, policy, batch, depth):
+        for key, target in self.batch.items():
+            target.copy_(batch[key])
+        for key, target in self.prefix.items():
+            target.copy_(getattr(depth, key))
+        initial, _ = depth.sensor.features(unpack(batch["state"][:, 0]), depth.refs)
+        torch.testing.assert_close(initial, depth.recorded, atol=0, rtol=0)
+
+        def rollout():
+            fixed = FixedImaginedDepth(depth.sensor, *self.prefix.values())
+            result = policy.loss(self.batch, self.horizon, fixed)
+            result[0].backward()
+            return (*result, fixed.valid, fixed.exposures)
+
+        current = torch.cuda.current_stream(self.stream.device)
+        if self.graph is None:
+            self.stream.wait_stream(current)
+            restore_gc = gc.isenabled()
+            if restore_gc:
+                gc.disable()
+            try:
+                with torch.cuda.stream(self.stream):
+                    if self.warmups < 2:
+                        outputs = rollout()
+                    else:
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=self.stream):
+                            self.outputs = rollout()
+                        self.graph = graph
+                        graph.replay()
+                        outputs = self.outputs
+            finally:
+                current.wait_stream(self.stream)
+                if restore_gc:
+                    gc.enable()
+            self.warmups += 1
+        else:
+            self.graph.replay()
+            outputs = self.outputs
+        loss, features, labels, valid, exposures = outputs
+        depth.sensor.valid += valid
+        depth.sensor.total += (self.horizon + 1) * len(initial) * 35
+        depth.sensor.imagined_exposures += int(exposures)
+        depth.sensor.paired_starts += len(initial)
+        return loss, features, labels
+
+
+class Imagination:
+    def __init__(self, actor, wm, geo, joints, args):
+        self.actor, self.wm, self.geo, self.joints = actor, wm, geo, joints
+        self.ema = copy.deepcopy(actor).requires_grad_(False)
+        self.mirror = Mirror(joints)
+        width = (FRAME + 1) * HISTORY + 3 + 70
+        self.critic = nn.Sequential(
+            nn.Linear(width, 256),
+            nn.ELU(),
+            nn.Linear(256, 128),
+            nn.ELU(),
+            nn.Linear(128, 1),
+        ).to(joints.default.device)
+        nn.init.zeros_(self.critic[-1].weight)
+        nn.init.zeros_(self.critic[-1].bias)
+        self.actor_opt = torch.optim.Adam(
+            actor.terrain_residual.parameters(), lr=args.actor_lr
+        )
+        self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=args.critic_lr)
+        self.critic_epochs = args.critic_epochs
+        self.actor_backend = args.actor_backend
+        self.actor_step = (
+            torch.compile(imagined_step, fullgraph=True, dynamic=False)
+            if self.actor_backend != "eager"
+            else imagined_step
+        )
+        self.graph = None
+
+    def loss(self, batch, horizon, depth):
+        return imagined_loss(
+            self.actor,
+            self.critic,
+            self.wm,
+            self.geo,
+            self.joints,
+            self.mirror,
+            batch,
+            horizon,
+            depth,
+            self.actor_step,
+        )
+
+    def update(self, batch, horizon, depth=None):
+        if self.actor_backend == "cuda-graph" and (
+            self.graph is None or self.graph.horizon != horizon
+        ):
+            self.graph = CourseActorGraph(
+                batch, depth, horizon, self.joints.default.device
+            )
+        if self.graph is None or self.graph.graph is None:
+            self.actor_opt.zero_grad(set_to_none=True)
+        with frozen(self.wm), frozen(self.critic):
+            if self.graph is None:
+                loss, features, labels = self.loss(batch, horizon, depth)
+            else:
+                loss, features, labels = self.graph.run(self, batch, depth)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Nonfinite course imagination")
+            if self.graph is None:
+                loss.backward()
+        actor_grad = nn.utils.clip_grad_norm_(
+            self.actor.terrain_residual.parameters(), 0.5, error_if_nonfinite=True
+        )
+        self.actor_opt.step()
+        with torch.no_grad():
+            for average, param in zip(
+                self.ema.terrain_residual.parameters(),
+                self.actor.terrain_residual.parameters(),
+                strict=True,
+            ):
+                average.lerp_(param, 0.04)
+        for _ in range(self.critic_epochs):
+            order = torch.randperm(len(labels), device=labels.device)
+            for ids in order.chunk(4):
+                self.critic_opt.zero_grad(set_to_none=True)
+                value_loss = (
+                    (self.critic(features[ids]).squeeze(-1) - labels[ids])
+                    .square()
+                    .mean()
+                )
+                value_loss.backward()
+                nn.utils.clip_grad_norm_(
+                    self.critic.parameters(), 1.0, error_if_nonfinite=True
+                )
+                self.critic_opt.step()
+        return {
+            "actor_loss": loss.item(),
+            "actor_graph_captured": self.graph is not None
+            and self.graph.graph is not None,
+            "actor_grad": actor_grad.item(),
+            "critic_loss": value_loss.item(),
+        }
+
+
+@torch.no_grad()
+def evaluate(
+    actor,
+    config,
+    rows,
+    max_steps,
+    seed,
+    repeats=1,
+    actor_observation="truth",
+    pstm_backend="gpu",
+    query_layout="pelvis",
+):
+    outcomes = []
+    for row in rows:
+        atlas = TerrainCourse(course_specs("validation", [row]))
+        e = TerrainG1(
+            len(KINDS) * repeats, config, atlas, max_steps=max_steps, seed=seed
+        )
+        geo = CourseGeometry(e.model, e.device, e.surface)
+        sensor_type = GpuCourseDepth if pstm_backend == "gpu" else CourseDepth
+        sensor = (
+            (sensor_type(atlas, e.num_envs, e.device, replay_capacity=0, query_layout=query_layout)
+             if pstm_backend == "gpu" else sensor_type(atlas, e.num_envs, e.device, replay_capacity=0))
+            if actor_observation == "pstm"
+            else None
+        )
+        history = e.qpos.new_zeros(e.num_envs, HISTORY, FRAME)
+        lag = torch.arange(HISTORY - 1, -1, -1, device=e.device)
+        active = torch.ones(e.num_envs, device=e.device, dtype=torch.bool)
+        success, fall, exit_lane = (torch.zeros_like(active) for _ in range(3))
+        far = e.qpos[:, 0].clone() - e.origins[:, 0]
+        contacts = torch.zeros(e.num_envs, 2, device=e.device, dtype=torch.bool)
+        landings = e.steps.clone()
+        edge = e.steps.clone()
+        coverage = far.new_zeros(len(far))
+        for tick in range(max_steps):
+            raw = e.state()
+            state = unpack(raw)
+            prev = e.joints.from_controls(e.ctrl)
+            history = torch.cat(
+                (history[:, 1:], proprioception(raw, e.joints.default, prev)[:, None]),
+                1,
+            )
+            mask = e.steps[:, None] >= lag
+            terrain = (
+                sensor.observe(raw, e.steps, e.episode, tick)
+                if sensor is not None
+                else None
+            )
+            command, terrain, _ = observation(actor, geo, state, history, mask, terrain)
+            mean = actor.mean(history, mask, command, terrain)
+            following, _, failed, terminal = e.step(
+                actor.transform(mean).clamp(-10, 10)
+            )
+            success |= active & e.passed
+            fall |= active & e.fallen
+            exit_lane |= active & e.exited
+            far = torch.where(
+                active, torch.maximum(far, following[:, 0] - e.origins[:, 0]), far
+            )
+            struck = torch.zeros_like(contacts)
+            for load in e.loads.unbind(1):
+                following_contact = torch.where(contacts, load > 10, load >= 35)
+                struck |= ~contacts & following_contact
+                contacts = following_contact
+            struck &= active[:, None]
+            on_course = (following[:, 0] - e.origins[:, 0] > 1.85)[:, None]
+            struck &= on_course
+            sole = geo.support_fraction(unpack(following))
+            landings += struck.sum(1)
+            edge += (struck & (sole < 0.75)).sum(1)
+            coverage += (sole * struck).sum(1)
+            active &= ~(failed | terminal)
+            if not active.any():
+                break
+        for i in range(e.num_envs):
+            patch_id, cfg = atlas.specs[i % len(KINDS)]
+            outcomes.append(
+                dict(
+                    patch=patch_id,
+                    kind=cfg.kind,
+                    difficulty=cfg.difficulty,
+                    passed=bool(success[i]),
+                    fell=bool(fall[i]),
+                    exited=bool(exit_lane[i]),
+                    farthest_m=float(far[i]),
+                    steps_with_load=int(landings[i]),
+                    low_coverage_steps=int(edge[i]),
+                    coverage_sum=float(coverage[i]),
+                )
+            )
+    return outcomes
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--envs", type=int, default=384)
+    parser.add_argument("--batch", type=int, default=256)
+    parser.add_argument("--actor-batch", type=int, default=256)
+    parser.add_argument("--rounds", type=int, default=1000)
+    parser.add_argument("--wm-warmup", type=int, default=100)
+    parser.add_argument("--wm-updates", type=int, default=8)
+    parser.add_argument("--critic-epochs", type=int, default=5)
+    parser.add_argument("--actor-horizon", type=int, default=32)
+    parser.add_argument("--fixed-actor-horizon", action="store_true")
+    parser.add_argument("--horizon-stage-rounds", type=int, default=50)
+    parser.add_argument("--steps", type=int, default=5)
+    parser.add_argument("--wm-lr", type=float, default=1e-4)
+    parser.add_argument("--actor-lr", type=float, default=3e-4)
+    parser.add_argument("--critic-lr", type=float, default=3e-4)
+    parser.add_argument("--train-rows", type=int, nargs="+", default=[0, 2, 4])
+    parser.add_argument("--variants", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--eval-rows", type=int, nargs="*", default=list(range(10)))
+    parser.add_argument("--episode-steps", type=int, default=1050)
+    parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--seed", type=int, default=108)
+    parser.add_argument(
+        "--compile-wm", action="store_true", help="Alias for --wm-backend compile"
+    )
+    parser.add_argument("--wm-backend", choices=("eager", "compile", "cuda-graph"))
+    parser.add_argument(
+        "--actor-backend", choices=("eager", "compile", "cuda-graph"), default="eager"
+    )
+    parser.add_argument("--profile-phases", action="store_true")
+    parser.add_argument(
+        "--actor-observation", choices=("truth", "pstm"), default="truth"
+    )
+    parser.add_argument("--pstm-backend", choices=("gpu", "reference"), default="gpu")
+    parser.add_argument("--query-layout", choices=("pelvis","feet"), default="pelvis")
+    parser.add_argument("--freeze-wm", action="store_true")
+    parser.add_argument("--reset-terrain-heads", action="store_true")
+    args = parser.parse_args()
+    if args.query_layout == "feet" and (args.actor_observation != "pstm" or args.pstm_backend != "gpu"):
+        parser.error("Foot windows require GPU PSTM")
+    if args.compile_wm and args.wm_backend not in (None, "compile"):
+        parser.error("--compile-wm is an alias for --wm-backend compile")
+    args.wm_backend = args.wm_backend or ("compile" if args.compile_wm else "eager")
+    if args.actor_backend == "cuda-graph" and (
+        args.actor_observation != "pstm" or args.pstm_backend != "gpu"
+    ):
+        parser.error("Actor CUDA Graph requires GPU PSTM")
+    if not 8 <= args.actor_horizon <= 32 or args.wm_warmup >= args.rounds:
+        parser.error("Use an imagination horizon of 8–32 and leave rounds after warmup")
+    if (
+        min(
+            args.envs,
+            args.batch,
+            args.actor_batch,
+            args.steps,
+            args.wm_updates,
+            args.critic_epochs,
+            args.horizon_stage_rounds,
+            args.episode_steps,
+            args.save_every,
+        )
+        <= 0
+    ):
+        parser.error("Run sizes must be positive")
+
+    torch.set_float32_matmul_precision("high")
+    torch.manual_seed(args.seed)
+    checkpoint = torch.load(
+        args.checkpoint, map_location="cpu", weights_only=True, mmap=True
+    )
+    config = checkpoint["config"]
+    course_source = "run" in checkpoint and "ema" in checkpoint
+    iteration = (
+        checkpoint["run"]["initial_iteration"]
+        if course_source
+        else checkpoint["iteration"]
+    )
+    if config.get("stage") != "E6" or iteration != 5000:
+        parser.error("Use E6 5k or a terrain checkpoint derived from E6 5k")
+    args.output.mkdir(parents=True, exist_ok=False)
+    run = {
+        **vars(args),
+        "checkpoint": str(args.checkpoint),
+        "output": str(args.output),
+        "checkpoint_sha256": hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
+        "initial_iteration": iteration,
+        "source_course_round": checkpoint["round"] if course_source else None,
+        "history": HISTORY,
+        "architecture": "E6 contact world model with differentiable imagination",
+        "world_model_observation": "truth",
+        "finish_m": FINISH,
+    }
+    (args.output / "config.json").write_text(json.dumps(run, indent=2) + "\n")
+
+    atlas = TerrainCourse(course_specs("train", args.train_rows, args.variants))
+    env = TerrainG1(
+        args.envs,
+        config,
+        atlas,
+        max_steps=args.episode_steps,
+        training=True,
+        seed=args.seed,
+    )
+    geo = CourseGeometry(env.model, env.device, env.surface)
+    actor = StepActor(config).to(env.device)
+    weights = checkpoint["ema"] if course_source else checkpoint["policy"]["ema"]
+    incompatible = actor.load_state_dict(weights, strict=course_source)
+    if (
+        incompatible.missing_keys
+        != (
+            []
+            if course_source
+            else ["terrain_residual.weight", "terrain_residual.bias"]
+        )
+        or incompatible.unexpected_keys
+    ):
+        raise ValueError(f"Incompatible E6 actor weights: {incompatible}")
+    if args.reset_terrain_heads:
+        nn.init.zeros_(actor.terrain_residual.weight)
+        nn.init.zeros_(actor.terrain_residual.bias)
+    actor.net.requires_grad_(False)
+    model = new_model(env.device, config)
+    model.load_state_dict(checkpoint["model"])
+    wm_opts = tgi_optimizers(model, "world", args.wm_lr)
+    policy = Imagination(actor, model, geo, env.joints, args)
+    if course_source and not args.reset_terrain_heads:
+        policy.critic.load_state_dict(checkpoint["critic"])
+    depth = None
+    if args.actor_observation == "pstm":
+        if args.pstm_backend == "gpu":
+            depth = GpuCourseDepth(
+                atlas,
+                args.envs,
+                env.device,
+                actor_batch=args.actor_batch,
+                horizon=args.actor_horizon, query_layout=args.query_layout,
+            )
+        else:
+            depth = CourseDepth(atlas, args.envs, env.device)
+    collector = Collector(env, actor, seed=args.seed + 1, course=geo, depth=depth)
+    rng = torch.Generator(device=env.device).manual_seed(args.seed + 2)
+    wm_graph = args.wm_backend == "cuda-graph"
+    wm_loss = training_losses
+    if args.wm_backend != "eager":
+        wm_loss = torch.compile(
+            training_losses,
+            fullgraph=True,
+            dynamic=False,
+            mode="reduce-overhead" if wm_graph else "default",
+        )
+
+    if args.eval_rows:
+        (args.output / "before.json").write_text(
+            json.dumps(
+                evaluate(
+                    policy.ema,
+                    config,
+                    args.eval_rows,
+                    args.episode_steps,
+                    args.seed + 3,
+                    actor_observation=args.actor_observation,
+                    pstm_backend=args.pstm_backend, query_layout=args.query_layout,
+                ),
+                indent=2,
+            )
+            + "\n"
+        )
+    started = perf_counter()
+    torch.cuda.reset_peak_memory_stats()
+    wm_updates, actor_updates = 0, 0
+    device_peak = 0
+    with (args.output / "metrics.jsonl").open("w", buffering=1) as log:
+        for iteration in range(1, args.rounds + 1):
+            phase_start = perf_counter()
+            stats = collector.collect(
+                args.steps, policy_version=actor_updates, update_norm=False
+            )
+            if args.profile_phases:
+                torch.cuda.synchronize()
+                collected = perf_counter()
+            losses = []
+            for _ in range(0 if args.freeze_wm else args.wm_updates):
+                batch = collector.replay.sample(args.batch, generator=rng)
+                if batch is None:
+                    break
+                losses.append(
+                    update(
+                        model, geo, wm_opts, batch, loss_fn=wm_loss, cuda_graph=wm_graph
+                    )
+                )
+                wm_updates += 1
+            row = dict(
+                round=iteration,
+                transitions=collector.replay.count * args.envs,
+                wm_updates=wm_updates,
+                actor_updates=actor_updates,
+                falls_or_exits=int(stats[0]),
+            )
+            if args.profile_phases:
+                torch.cuda.synchronize()
+                modeled = perf_counter()
+                row.update(collect_s=collected - phase_start, wm_s=modeled - collected)
+            if losses:
+                row.update(
+                    zip(
+                        ("wm_loss", "delta_mse", "contact_bce", "wm_grad"),
+                        torch.stack(losses).mean(0).tolist(),
+                        strict=True,
+                    )
+                )
+            if (losses or args.freeze_wm) and iteration > args.wm_warmup:
+                starts = collector.replay.sample(
+                    args.actor_batch, generator=rng, starts_only=True
+                )
+                horizon = args.actor_horizon
+                if not args.fixed_actor_horizon:
+                    horizon = min(
+                        horizon,
+                        8
+                        + 8
+                        * (
+                            (iteration - args.wm_warmup - 1)
+                            // args.horizon_stage_rounds
+                        ),
+                    )
+                branch = (
+                    depth.branch(collector.replay, starts)
+                    if depth is not None
+                    else None
+                )
+                row.update(policy.update(starts, horizon, branch), horizon=horizon)
+                actor_updates += 1
+                row["actor_updates"] = actor_updates
+            if args.profile_phases:
+                torch.cuda.synchronize()
+                free, total = torch.cuda.mem_get_info()
+                device_peak = max(device_peak, total - free)
+                row.update(
+                    actor_critic_s=perf_counter() - modeled,
+                    cuda_device_used_bytes=total - free,
+                    cuda_device_peak_sampled_bytes=device_peak,
+                )
+            row["time_s"] = perf_counter() - started
+            row["steps_per_second"] = row["transitions"] / row["time_s"]
+            row["cuda_peak_bytes"] = torch.cuda.max_memory_allocated()
+            if depth is not None:
+                row.update(depth.metrics())
+            print(json.dumps(row, allow_nan=False), file=log)
+            if iteration == 1 or iteration % 25 == 0 or iteration == args.rounds:
+                print(json.dumps(row, allow_nan=False), flush=True)
+            if iteration % args.save_every == 0 or iteration == args.rounds:
+                temporary = args.output / "checkpoint.tmp"
+                torch.save(
+                    dict(
+                        round=iteration,
+                        config=config,
+                        run=run,
+                        model=model.state_dict(),
+                        actor=actor.state_dict(),
+                        ema=policy.ema.state_dict(),
+                        critic=policy.critic.state_dict(),
+                        wm_optimizers=[opt.state_dict() for opt in wm_opts],
+                        actor_optimizer=policy.actor_opt.state_dict(),
+                        critic_optimizer=policy.critic_opt.state_dict(),
+                    ),
+                    temporary,
+                )
+                temporary.replace(args.output / "latest.pt")
+    if args.eval_rows:
+        (args.output / "after.json").write_text(
+            json.dumps(
+                evaluate(
+                    policy.ema,
+                    config,
+                    args.eval_rows,
+                    args.episode_steps,
+                    args.seed + 3,
+                    actor_observation=args.actor_observation,
+                    pstm_backend=args.pstm_backend, query_layout=args.query_layout,
+                ),
+                indent=2,
+            )
+            + "\n"
+        )
+
+
+if __name__ == "__main__":
+    main()

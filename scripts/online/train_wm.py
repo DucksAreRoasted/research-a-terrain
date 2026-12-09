@@ -19,16 +19,21 @@ from research_a.online.dynamics import (
     new_model,
     objective,
     optimizers,
+    training_losses,
     update,
 )
 from research_a.online.env import FlatG1
+from research_a.online.optimization import schedule, tgi_optimizers
 from research_a.online.policy import Policy, check_value
+from research_a.online.stages import STAGES, stage_config
+from research_a.online.tgi_flat import FlatReward
 from research_a.paths import RESULTS
 
 
 @torch.no_grad()
 def evaluate(model, geo, batch):
-    loss, mse, bce, out, final = objective(model, geo, batch)
+    diagnostics = {}
+    loss, mse, bce, out, final = objective(model, geo, batch, diagnostics=diagnostics)
     truth = unpack(batch["state"][:, -1])
     pred = out[:, :, 70:] >= 0
     contact = batch["next_contact"]
@@ -39,6 +44,7 @@ def evaluate(model, geo, batch):
         return (a - b).norm(dim=-1).mean().item()
 
     metrics = {
+        **diagnostics,
         "loss": loss.item(),
         "delta_mse": mse.item(),
         "contact_bce": bce.item(),
@@ -57,13 +63,13 @@ def evaluate(model, geo, batch):
     return metrics
 
 
-def reference_batches(actor, seed):
-    env = FlatG1(128, foot_sensors=True)
+def reference_batches(actor, seed, config=None):
+    env = FlatG1(128, foot_sensors=True, config=config)
     batches = []
     for offset in (10, 20):
         env.reset()
         c = Collector(env, actor, seed=seed + offset)
-        c.collect(100)
+        c.collect(100, update_norm=False)
         rng = torch.Generator(device=env.device).manual_seed(seed + offset + 1)
         batches.append(c.replay.sample(1024, generator=rng))
     return batches
@@ -72,6 +78,7 @@ def reference_batches(actor, seed):
 def sim_tensors(c):
     e = c.env
     return {
+        **({"heading_target": c.heading_target} if c.flat_reward is not None else {}),
         "qpos": e.qpos,
         "qvel": e.qvel,
         "ctrl": e.ctrl,
@@ -151,9 +158,41 @@ def restore(path, config, c, model, opts, rng, policy, valid):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--profile", choices=PROFILES, required=True)
+    p.add_argument(
+        "--stage",
+        choices=STAGES,
+        help="Cumulative TGI flat experiment; sets the policy and update schedule",
+    )
     p.add_argument("--rounds", type=int, default=300)
     p.add_argument("--seed", type=int, default=108)
     p.add_argument("--run", type=Path, required=True)
+    p.add_argument(
+        "--tgi-flat", action="store_true", help="TGI flat rewards and heading commands"
+    )
+    p.add_argument(
+        "--linear-actions",
+        action="store_true",
+        help="Remove tanh and unit clipping, keep joint/actuator bounds",
+    )
+    p.add_argument("--wm-per-round", type=int, default=4)
+    p.add_argument(
+        "--wm-backend",
+        choices=("eager", "compile", "cuda-graph"),
+        default="eager",
+        help="Execution mode for the eight-step world-model loss",
+    )
+    p.add_argument("--actor-backend", choices=("eager", "cuda-graph"), default="eager")
+    p.add_argument(
+        "--sample-mirror",
+        action="store_true",
+        help="Sample up to 4096 imagined observations for mirror consistency",
+    )
+    p.add_argument(
+        "--critic-epochs",
+        type=int,
+        default=1,
+        help="Four shuffled minibatches per epoch",
+    )
     p.add_argument("--resume", type=Path)
     p.add_argument(
         "--policy",
@@ -184,6 +223,17 @@ def main():
         help="Constrain absolute speeds in paired rollouts, inherited on resume",
     )
     args = p.parse_args()
+    if args.stage:
+        args.policy = args.linear_actions = args.tgi_flat = True
+        args.policy_horizon = 32
+        args.wm_per_round = 8
+        args.critic_epochs = 5
+    if args.actor_backend == "cuda-graph" and args.stage not in ("E5", "E6"):
+        p.error("Actor CUDA Graph requires stage E5 or E6")
+    if min(args.wm_per_round, args.critic_epochs) < 1:
+        p.error("Update counts must be positive")
+    if args.tgi_flat and (not args.policy or args.paired_weight):
+        p.error("--tgi-flat requires --policy and excludes paired commands")
     if args.policy_horizon and not args.policy:
         p.error("--policy-horizon requires --policy")
     if args.absolute_pair and not args.policy:
@@ -206,23 +256,58 @@ def main():
         "lr": 2e-4,
         "capacity": 200,
         "steps": 5,
-        "wm_per_round": 4,
+        "wm_per_round": args.wm_per_round,
     }
+    if args.linear_actions:
+        config["linear_actions"] = True
+    if args.critic_epochs != 1:
+        config["critic_epochs"] = args.critic_epochs
+    if args.tgi_flat:
+        config["reward"] = "tgi_flat_v1"
+    if args.stage:
+        config.update(stage_config(args.stage))
     folder = RESULTS / "m0_4" / args.run
     folder.mkdir(parents=True, exist_ok=False)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     torch.manual_seed(args.seed)
-    actor = ColdActor().cuda().eval().requires_grad_(False)
-    train, valid = reference_batches(actor, args.seed)
-    env = FlatG1(n, foot_sensors=True)
+    actor = ColdActor(config=config).cuda().eval().requires_grad_(False)
+    train, valid = reference_batches(actor, args.seed, config)
+    env = FlatG1(n, foot_sensors=True, config=config)
     c = Collector(env, actor, seed=args.seed + 1)
     geo = FlatGeometry(env.model, env.device)
-    model = new_model(env.device)
-    opts = optimizers(model, config["lr"])
+    model = new_model(env.device, config)
+    cuda_graph = args.wm_backend == "cuda-graph"
+    loss_fn = training_losses
+    if args.wm_backend != "eager":
+        loss_fn = torch.compile(
+            training_losses,
+            fullgraph=True,
+            dynamic=False,
+            mode="reduce-overhead" if cuda_graph else "default",
+        )
+    opts = (
+        tgi_optimizers(model, "world", config["lr"])
+        if actor.tgi_optim
+        else optimizers(model, config["lr"])
+    )
     rng = torch.Generator(device=env.device).manual_seed(args.seed + 2)
     iteration = updates = 0
     stats = env.steps.new_zeros(4)
-    policy = Policy(actor, env.joints) if args.policy else None
+    policy = None
+    if args.policy:
+        policy = Policy(
+            actor,
+            env.joints,
+            imagined_critic=config.get("imagined_critic", False),
+            actor_graph=args.actor_backend == "cuda-graph",
+            sample_mirror=args.sample_mirror,
+        )
+    if policy is not None:
+        policy.critic_epochs = args.critic_epochs
+    if args.tgi_flat:
+        policy.flat_reward = c.flat_reward = FlatReward(
+            geo, env.joints, impact=config.get("impact", False)
+        )
     if args.resume:
         iteration, updates, stats = restore(
             args.resume, config, c, model, opts, rng, policy, valid
@@ -231,6 +316,9 @@ def main():
             p.error("Target must be later than the checkpoint")
     else:
         calibrate(model, geo, train)
+        if config.get("warmup_steps"):
+            stats += c.collect(config["warmup_steps"])
+            policy.sync_stats()
     if args.balance_weight is not None:
         policy.balance_weight = args.balance_weight
     if args.paired_weight is not None:
@@ -267,6 +355,9 @@ def main():
                 "balance_weight": policy.balance_weight if policy else 0.0,
                 "paired_weight": policy.paired_weight if policy else 0.0,
                 "absolute_pair": policy.absolute_pair if policy else False,
+                "wm_backend": args.wm_backend,
+                "actor_backend": args.actor_backend,
+                "sample_mirror": args.sample_mirror,
                 "initial": evaluate(model, geo, valid),
             }
         )
@@ -274,23 +365,34 @@ def main():
         begin = time.monotonic()
         while iteration < args.rounds:
             active = policy is not None and iteration >= 300
-            if active:
+            if active and not args.tgi_flat:
                 c.command[1::2, 0] = 0.2
-            stats += c.collect(policy_version=policy.updates if active else 0)
+            learning_rates = (
+                schedule(iteration, opts, policy, config["lr"])
+                if actor.tgi_optim
+                else {}
+            )
+            steps = 2 + iteration % 2 if actor.tgi_optim else 5
+            stats += c.collect(steps, policy_version=policy.updates if active else 0)
+            if policy and not active:
+                policy.sync_stats()
             iteration += 1
             values = []
-            for _ in range(4):
+            for _ in range(args.wm_per_round):
                 b = c.replay.sample(batch, generator=rng)
                 if b is None:
                     if iteration > 1:
                         raise RuntimeError("No valid training windows")
                     break
-                values.append(update(model, geo, opts, b))
+                values.append(
+                    update(model, geo, opts, b, loss_fn=loss_fn, cuda_graph=cuda_graph)
+                )
                 updates += 1
             row = {
+                **learning_rates,
                 "iteration": iteration,
                 "wm_updates": updates,
-                "skipped": 4 * iteration - updates,
+                "skipped": args.wm_per_round * iteration - updates,
                 "actor_updates": 0,
                 "critic_updates": 0,
                 "fpm_updates": 0,
@@ -302,19 +404,41 @@ def main():
                 monitor = check_value(
                     policy.critic, c.replay, args.seed + iteration, monitor=True
                 )
-                policy.bootstrap = monitor["bootstrap"]
-                row.update(monitor)
+                if policy.imagined_critic:
+                    monitor["value_audit_passed"] = monitor.pop("bootstrap")
+                else:
+                    policy.bootstrap = monitor["bootstrap"]
+                row.update(monitor, bootstrap=policy.bootstrap)
                 starts = c.replay.sample(batch, generator=rng, starts_only=True)
                 command = c.command[starts["env"]]
+                if args.tgi_flat:
+                    slots = starts["start"] % c.replay.capacity
+                    command = c.replay.data["command"][slots, starts["env"]]
+                    zero = torch.rand(batch, 1, device=env.device, generator=rng) < 0.1
+                    command = command.masked_fill(zero, 0)
+                    speed = command[:, :2].norm(dim=1) + command[:, 2].abs()
+                    row["gait_active"] = (speed > 0.2).float().mean().item()
+                    row["stand_fraction"] = (speed < 0.05).float().mean().item()
                 row.update(policy.update(model, geo, starts, command, c.replay))
+                if args.linear_actions:
+                    joint_delta = (
+                        env.joints.from_controls(env.ctrl) - env.joints.default
+                    ).abs()
+                    row["over_quarter_rad"] = (
+                        (joint_delta > 0.25).any(1).float().mean().item()
+                    )
                 row.update(
                     actor_updates=policy.updates,
-                    critic_updates=4 * policy.updates + policy.calibration_steps,
+                    critic_updates=4 * policy.critic_epochs * policy.updates
+                    + policy.calibration_steps,
                 )
                 if saving:
                     # Audit the updated critic with the same seed as check_value.py.
                     audit = check_value(policy.critic, c.replay, 1621, monitor=True)
-                    policy.bootstrap = audit["bootstrap"]
+                    if policy.imagined_critic:
+                        audit["value_audit_passed"] = audit.pop("bootstrap")
+                    else:
+                        policy.bootstrap = audit["bootstrap"]
                     row.update({"checkpoint/" + k: v for k, v in audit.items()})
             if values:
                 row.update(
@@ -327,6 +451,12 @@ def main():
                 row["last_env"] = b["env"][0].item()
             if iteration % 25 == 0 or iteration == args.rounds:
                 metrics = evaluate(model, geo, valid)
+                if config.get("force_head"):
+                    # The fixed validation set covers cold starts. Monitor recent motion separately.
+                    recent = {}
+                    with torch.no_grad():
+                        objective(model, geo, b, diagnostics=recent)
+                    row.update({"replay/" + k: v for k, v in recent.items()})
                 row.update({"val/" + k: v for k, v in metrics.items()})
                 row["seconds"] = time.monotonic() - begin
                 row["torch_peak_bytes"] = torch.cuda.max_memory_allocated()

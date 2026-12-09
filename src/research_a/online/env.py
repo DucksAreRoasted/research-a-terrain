@@ -11,11 +11,14 @@ from research_a.online.actions import JointTargets
 from research_a.robots.g1 import CONTROL_DECIMATION, SIM_DT
 
 
-def flat_model(*, foot_sensors=False):
+def flat_model(*, foot_sensors=False, terrain=None, ground_plane=True):
     spec = Entity(get_g1_robot_cfg()).spec
-    spec.worldbody.add_geom(
-        name="ground", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.05]
-    )
+    if ground_plane:
+        spec.worldbody.add_geom(
+            name="ground", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.05]
+        )
+    if terrain is not None:
+        terrain.add_to(spec)
     if foot_sensors:
         for side in ("left", "right"):
             spec.add_sensor(
@@ -23,8 +26,8 @@ def flat_model(*, foot_sensors=False):
                 type=mujoco.mjtSensor.mjSENS_CONTACT,
                 objtype=mujoco.mjtObj.mjOBJ_BODY,
                 objname=f"{side}_ankle_roll_link",
-                reftype=mujoco.mjtObj.mjOBJ_GEOM,
-                refname="ground",
+                reftype=mujoco.mjtObj.mjOBJ_GEOM if ground_plane else mujoco.mjtObj.mjOBJ_BODY,
+                refname="ground" if ground_plane else "world",
                 intprm=[2, 3, 1],  # force, net wrench in world axes, one slot
             )
     model = spec.compile()
@@ -36,7 +39,15 @@ class FlatG1:
     """State is [qpos(36), qvel(35)]. Read snapshots before resetting done rows."""
 
     def __init__(
-        self, num_envs, device="cuda:0", max_steps=1000, *, foot_sensors=False
+        self,
+        num_envs,
+        device="cuda:0",
+        max_steps=1000,
+        *,
+        foot_sensors=False,
+        config=None,
+        terrain=None,
+        ground_plane=True,
     ):
         if num_envs < 1 or max_steps < 1:
             raise ValueError("Positive batch and episode length required")
@@ -47,8 +58,14 @@ class FlatG1:
             self.device = torch.device("cuda", torch.cuda.current_device())
         self.num_envs = num_envs
         self.max_steps = max_steps
-        self.model = flat_model(foot_sensors=foot_sensors)
-        self.joints = JointTargets(self.model, self.device)
+        self.model = flat_model(
+            foot_sensors=foot_sensors, terrain=terrain, ground_plane=ground_plane
+        )
+        config = config or {}
+        self.joints = JointTargets(
+            self.model, self.device, tgi_pose=config.get("tgi_pose", False)
+        )
+        self.joints.linear_actions = config.get("linear_actions", False)
         cfg = SimulationCfg(
             nconmax=64,
             njmax=256,
@@ -61,13 +78,24 @@ class FlatG1:
         self.ctrl = wp.to_torch(data.ctrl)
         self.time = wp.to_torch(data.time)
         self.loads = None
+        self.foot_forces = None
         if foot_sensors:
             start = self.model.sensor("left_ground_force").adr[0]
+            if config.get("force_head"):
+                self.force_xyz = wp.to_torch(data.sensordata)[
+                    :, start : start + 6
+                ].unflatten(1, (2, 3))
+                self.foot_forces = self.qpos.new_empty(
+                    num_envs, CONTROL_DECIMATION, 2, 3
+                )
             self.force_z = wp.to_torch(data.sensordata)[:, start + 2 : start + 6 : 3]
             self.loads = self.qpos.new_empty(num_envs, CONTROL_DECIMATION, 2)
         self.initial = torch.tensor(
             self.model.key("init_state").qpos, device=self.device, dtype=torch.float32
         )
+        if config.get("tgi_pose"):
+            self.initial[2] = 0.78
+            self.initial[7:] = self.joints.default
         self.steps = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self.episode = torch.full_like(self.steps, -1)
         # mjlab's reset mask bridge keeps its original Warp stream.
@@ -128,6 +156,9 @@ class FlatG1:
                 self.sim.step()
                 if self.loads is not None:
                     self.loads[:, tick] = self.force_z.abs()
+                    if self.foot_forces is not None:
+                        # Sensor pair reports foot on ground; supervise ground on foot.
+                        self.foot_forces[:, tick] = -self.force_xyz
                 upright = 1 - 2 * self.qpos[:, 4:6].square().sum(-1)
                 fallen |= (self.qpos[:, 2] < 0.5) | (upright < 0.65)
         self.steps += 1

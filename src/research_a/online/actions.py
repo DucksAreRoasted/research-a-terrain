@@ -6,7 +6,8 @@ import torch
 
 
 class JointTargets:
-    def __init__(self, model, device):
+    def __init__(self, model, device, *, tgi_pose=False):
+        self.linear_actions = False
         ids = model.actuator_trnid[:, 0]
         if (
             (model.nq, model.nv, model.nu) != (36, 35, 29)
@@ -26,6 +27,14 @@ class JointTargets:
         self.default = torch.tensor(
             model.key("init_state").qpos[7:], device=device, dtype=torch.float32
         )
+        if tgi_pose:
+            for side in ("left", "right"):
+                for name, value in (
+                    ("hip_pitch", -0.18),
+                    ("knee", 0.40),
+                    ("ankle_pitch", -0.22),
+                ):
+                    self.default[self.names.index(f"{side}_{name}_joint")] = value
         lo, hi = model.jnt_range[joints].T.copy()
         if not model.jnt_limited[joints].all():
             raise ValueError("Expected joint limits")
@@ -42,9 +51,9 @@ class JointTargets:
     def targets(self, actions):
         if actions.shape[-1] != 29:
             raise ValueError("Expected 29 normalized joint actions")
-        return (self.default + 0.25 * actions.clamp(-1, 1)).clamp(
-            self.lower, self.upper
-        )
+        if not self.linear_actions:
+            actions = actions.clamp(-1, 1)
+        return (self.default + 0.25 * actions).clamp(self.lower, self.upper)
 
     def controls(self, targets):
         return targets.index_select(-1, self.ctrl_from_joint)

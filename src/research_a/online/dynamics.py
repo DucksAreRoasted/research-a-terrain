@@ -1,14 +1,25 @@
 """Flat G1 dynamics in the 264-input, 72-output Research A representation."""
 
+import gc
+
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 from torch.nn import functional as F
 
 from research_a.models.one_step import DynamicsMLP
-from research_a.models.rollout import LegKinematics, advance, heading, mv, unpack
+from research_a.models.rollout import (
+    LegKinematics,
+    advance,
+    expmap,
+    heading,
+    mv,
+    unpack,
+)
 from research_a.online.replay import HORIZON
 from research_a.robots.g1 import FEET_NAMES
+
+SOLE_HALF = (0.093, 0.04)
 
 
 class FlatGeometry(LegKinematics):
@@ -51,6 +62,12 @@ class FlatGeometry(LegKinematics):
             capsule = model.geom(name + "1_collision")
             offsets[i, 2] = capsule.pos[2] - capsule.size[0]
         self.bottom = tensor(offsets)
+
+    def sole_gap(self, foot, orient):
+        return foot[..., 2] - (
+            orient[..., 2, 0].abs() * SOLE_HALF[0]
+            + orient[..., 2, 1].abs() * SOLE_HALF[1]
+        )
 
     def features(self, state, target, previous):
         p, r, q, v, w, dq = state
@@ -104,18 +121,120 @@ def deltas(states):
     ).reshape(len(states), -1, 70)
 
 
-def predict(model, geo, initial, targets, previous):
+class ForceDynamics(DynamicsMLP):
+    """Keep forward() and the state codec unchanged. Forces are in world-frame N."""
+
+    def __init__(self, widths=(1024, 1024, 1024)):
+        super().__init__(widths)
+        self.force_head = torch.nn.Linear(widths[-1], 6)
+
+    def forward_full(self, x):
+        hidden = (x - self.x_mean) / self.x_scale
+        for layer in self.net[:-1]:
+            hidden = layer(hidden)
+        out = self.net[-1](hidden)
+        force = self.force_head(hidden).unflatten(-1, (2, 3)) * 100.0
+        return out[..., :70] * self.y_scale + self.y_mean, out[..., 70:72], force
+
+
+class ContactDynamics(DynamicsMLP):
+    """Flat-ground specialization of TGI's generalized contact wrench model."""
+
+    def __init__(self, widths=(1024, 1024, 1024)):
+        super().__init__(widths)
+        # 70 free increments, 7 wrench parameters per sole, and a learned
+        # response to 6 floating-base and 12 leg generalized forces.
+        self.net[-1] = torch.nn.Linear(widths[-1], 70 + 14 + 70 * 18)
+        torch.nn.init.zeros_(self.net[-1].weight)
+        torch.nn.init.zeros_(self.net[-1].bias)
+        self.register_buffer(
+            "moment_arm", torch.tensor([SOLE_HALF[1], SOLE_HALF[0], 0.02])
+        )
+
+    def forward(self, state, geo, target, previous, *, extra_force=None):
+        x = geo.features(state, target, previous)
+        output = self.net((x - self.x_mean) / self.x_scale)
+        free, sole, response = output.split((70, 14, 70 * 18), -1)
+        sole = sole.unflatten(-1, (2, 7))
+        p, r, q = state[:3]
+        rot = geo.rest @ expmap(q[:, :12].reshape(-1, 2, 6, 1) * geo.axis)
+        foot, orient = p[:, None], r[:, None]
+        origins, axes = [], []
+        for j in range(6):
+            foot = foot + mv(orient, geo.pos[:, j])
+            origins.append(foot)
+            axes.append(mv(orient, geo.axis[:, j]))
+            orient = orient @ rot[:, :, j]
+        foot = foot + mv(orient, geo.bottom)
+        gap = geo.sole_gap(foot, orient)
+        loaded = torch.sigmoid((0.04 - gap) / 0.01) * sole[..., 0].sigmoid()
+        normal = loaded * F.softplus(sole[..., 1]) * 100
+        lateral = sole[..., 2:4]
+        norm = (lateral.square().sum(-1, keepdim=True) + 1e-8).sqrt()
+        tangential = lateral * (norm.tanh() / norm)
+        force = mv(
+            heading(r)[:, None],
+            torch.cat((normal[..., None] * tangential, normal[..., None]), -1),
+        )
+        moment = mv(orient, normal[..., None] * self.moment_arm * sole[..., 4:7].tanh())
+        if extra_force is not None:
+            force = force + extra_force
+        base_moment = (torch.linalg.cross(foot - p[:, None], force) + moment).sum(1)
+        lever = foot[:, :, None] - torch.stack(origins, 2)
+        torque = (
+            (
+                (
+                    torch.linalg.cross(lever, force[:, :, None].expand_as(lever))
+                    + moment[:, :, None]
+                )
+                * torch.stack(axes, 2)
+            )
+            .sum(-1)
+            .flatten(1)
+        )
+        wrench = torch.cat(
+            (
+                mv(r.mT, force.sum(1)) / 350,
+                mv(r.mT, base_moment) / 100,
+                torque / 50,
+            ),
+            -1,
+        )
+        normalized = free + mv(response.unflatten(-1, (70, 18)), wrench)
+        delta = normalized * self.y_scale + self.y_mean
+        return delta, torch.logit(loaded.clamp(1e-5, 1 - 1e-5)), force
+
+
+def dynamics_step(model, geo, state, target, previous, *, with_force=False):
+    if isinstance(model, ContactDynamics):
+        delta, logits, force = model(state, geo, target, previous)
+        out = torch.cat((delta, logits), -1)
+    else:
+        features = geo.features(state, target, previous)
+        force = None
+        if with_force:
+            delta, logits, force = model.forward_full(features)
+            out = torch.cat((delta, logits), -1)
+        else:
+            out = model(features)
+    return advance(state, out[:, :70]), out, force
+
+
+def predict(model, geo, initial, targets, previous, *, forces=None):
     state = unpack(initial)
     outputs = []
     for target in targets.unbind(1):
-        out = model(geo.features(state, target, previous))
-        state = advance(state, out[:, :70])
+        state, out, force = dynamics_step(
+            model, geo, state, target, previous, with_force=forces is not None
+        )
+        if forces is not None:
+            forces.append(force)
         outputs.append(out)
         previous = target
     return torch.stack(outputs, 1), state
 
 
-def objective(model, geo, batch):
+def objective(model, geo, batch, *, diagnostics=None):
     states = batch["state"]
     if states.shape[1:] != (HORIZON + 1, 71) or batch["target"].shape != (
         len(states),
@@ -123,18 +242,58 @@ def objective(model, geo, batch):
         29,
     ):
         raise ValueError("Expected nine states and eight controls")
+    forces = [] if isinstance(model, (ForceDynamics, ContactDynamics)) else None
     out, end = predict(
-        model, geo, states[:, 0], batch["target"], batch["previous"][:, 0]
+        model,
+        geo,
+        states[:, 0],
+        batch["target"],
+        batch["previous"][:, 0],
+        forces=forces,
     )
     mse = ((out[:, :, :70] - deltas(states)) / model.y_scale).square().mean()
     bce = F.binary_cross_entropy_with_logits(
         out[:, :, 70:], batch["next_contact"].float()
     )
-    return mse + 0.5 * bce, mse, bce, out, end
+    loss = mse + 0.5 * bce
+    if forces is not None:
+        predicted = torch.stack(forces, 1)
+        actual = batch["foot_force"]
+        if predicted.shape != actual.shape:
+            raise ValueError(
+                "Expected one world-frame XYZ vector per timestep and foot"
+            )
+        force_loss = (
+            F.smooth_l1_loss(predicted / 100, actual / 100, reduction="none")
+            .sum(-1)
+            .mean()
+        )
+        loss = loss + 0.5 * force_loss
+        if diagnostics is not None:
+            error = predicted.detach() - actual
+            hits = predicted.detach().norm(dim=-1) > 450
+            labels = actual.norm(dim=-1) > 450
+            diagnostics.update(
+                force_loss=force_loss.detach().item(),
+                force_error_n=error.norm(dim=-1).mean().item(),
+                force_z_mae_n=error[..., 2].abs().mean().item(),
+                impact_labels=labels.sum().item(),
+                impact_predictions=hits.sum().item(),
+                impact_hits=(hits & labels).sum().item(),
+                impact_f1=(
+                    2 * (hits & labels).sum() / (hits.sum() + labels.sum()).clamp_min(1)
+                ).item(),
+            )
+    return loss, mse, bce, out, end
 
 
-def new_model(device):
-    return DynamicsMLP((1024, 1024, 1024)).to(device)
+def new_model(device, config=None):
+    config = config or {}
+    if config.get("contact_impulse"):
+        cls = ContactDynamics
+    else:
+        cls = ForceDynamics if config.get("force_head") else DynamicsMLP
+    return cls((1024, 1024, 1024)).to(device)
 
 
 @torch.no_grad()
@@ -161,13 +320,30 @@ def optimizers(module, lr=2e-4):
     )
 
 
-def update(model, geo, opts, batch):
+def training_losses(model, geo, batch):
+    loss, mse, bce, _, _ = objective(model, geo, batch)
+    return loss, mse.detach(), bce.detach()
+
+
+def update(model, geo, opts, batch, *, loss_fn=training_losses, cuda_graph=False):
     for opt in opts:
         opt.zero_grad(set_to_none=True)
-    loss, mse, bce, _, _ = objective(model, geo, batch)
-    if not torch.isfinite(loss):
-        raise FloatingPointError("Non-finite rollout loss")
-    loss.backward()
+    # Triton finalizers can attempt to unload CUDA modules if cyclic GC
+    # runs during graph capture. Preserve the caller's GC setting.
+    restore_gc = cuda_graph and gc.isenabled()
+    if restore_gc:
+        gc.disable()
+    try:
+        if cuda_graph:
+            # Each minibatch consumes its own graph outputs before the next call.
+            torch.compiler.cudagraph_mark_step_begin()
+        loss, mse, bce = loss_fn(model, geo, batch)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Non-finite rollout loss")
+        loss.backward()
+    finally:
+        if restore_gc:
+            gc.enable()
     norm = torch.nn.utils.clip_grad_norm_(
         model.parameters(), 1.0, error_if_nonfinite=True
     )

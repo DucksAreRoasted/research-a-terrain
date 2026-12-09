@@ -43,7 +43,7 @@ def yaw_rotation(yaw):
 class MujocoCamera:
     def __init__(self, xml, rays):
         import mujoco
-        self.model = mujoco.MjModel.from_xml_string(xml)
+        self.model = xml if isinstance(xml, mujoco.MjModel) else mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
         self.rays = rays
         self.ids = np.empty(HEIGHT * WIDTH, np.int32)
@@ -56,11 +56,15 @@ class MujocoCamera:
         return self.capture_current()
 
     def capture_current(self):
-        import mujoco
         pelvis = self.data.body("pelvis")
-        rot = pelvis.xmat.reshape(3, 3)
-        origin = pelvis.xpos + rot @ MOUNT
-        dirs = (self.rays @ rot.T).ravel()
+        return self.capture_at(pelvis.xpos, pelvis.xmat.reshape(3, 3))
+
+    def capture_at(self, position, rotation):
+        """Read from a prescribed pelvis pose in the current MuJoCo scene."""
+        import mujoco
+
+        origin = position + rotation @ MOUNT
+        dirs = (self.rays @ rotation.T).ravel()
         mujoco.mj_multiRay(self.model, self.data, origin, dirs, None, True, -1,
                            self.ids, self.dist, None, self.dist.size, 5.)
         # Remove robot returns after raycasting, preserving self-occlusion.

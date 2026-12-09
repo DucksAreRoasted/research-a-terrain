@@ -19,6 +19,7 @@ from research_a.online.policy import (
     imagine,
 )
 from research_a.online.replay import OnlineReplay
+from research_a.online.tgi_flat import FlatReward
 
 
 def diagnose(path):
@@ -28,15 +29,22 @@ def diagnose(path):
     r.generation = s["generation"]
     r.data = s["replay"]
     m = flat_model()
-    actor = ColdActor()
+    config = s["config"]
+    actor = ColdActor(config=config)
     actor.load_state_dict(s["actor"])
-    p = Policy(actor, JointTargets(m, "cpu"))
+    p = Policy(actor, JointTargets(m, "cpu", tgi_pose=config.get("tgi_pose", False)))
     p.load_state_dict(s["policy"])
     row = check_value(p.critic, r, 1621)
     row["monitor"] = check_value(p.critic, r, 1621, monitor=True)
     geo = FlatGeometry(m, "cuda")
-    joints = JointTargets(m, "cuda")
-    net = new_model("cuda")
+    joints = JointTargets(m, "cuda", tgi_pose=config.get("tgi_pose", False))
+    joints.linear_actions = actor.linear_actions
+    net = new_model("cuda", config)
+    reward = (
+        FlatReward(geo, joints, impact=config.get("impact", False))
+        if config.get("reward")
+        else None
+    )
     net.load_state_dict(s["model"])
     actor.cuda()
     p.critic.cuda()
@@ -61,6 +69,7 @@ def diagnose(path):
                 cmd,
                 scale,
                 horizon=p.horizon,
+                flat_reward=reward,
                 balance_weight=p.balance_weight,
                 paired_weight=p.paired_weight,
                 absolute_pair=p.absolute_pair,

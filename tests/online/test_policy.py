@@ -37,6 +37,63 @@ class PolicyTests(unittest.TestCase):
         self.state[:, :36] = torch.tensor(m.key("init_state").qpos)
         self.state[:, 36:] = torch.randn(5, 35) * 0.1
 
+    def test_linear_control_and_twenty_critic_steps(self):
+        from unittest.mock import patch
+
+        actor = ColdActor(linear_actions=True)
+        p = Policy(actor, self.joints)
+        p.critic_epochs = 5
+        restored = Policy(ColdActor(linear_actions=True), self.joints)
+        restored.load_state_dict(p.state_dict())
+        self.assertEqual(restored.critic_epochs, 5)
+        raw = torch.full((5, 29), 2.0, requires_grad=True)
+        targets = self.joints.targets(actor.transform(raw))
+        self.assertTrue(((targets - self.joints.default) > 0.25).any())
+        self.assertTrue((targets <= self.joints.upper).all())
+        targets.sum().backward()
+        self.assertAlmostEqual(raw.grad[0, 0].item(), 0.25)
+        net = DynamicsMLP((32, 32))
+        net.y_scale.fill_(0.005)
+        b = {
+            "state": self.state[:, None],
+            "previous": self.joints.default.expand(5, 1, 29),
+            "history": torch.randn(5, 5, 96),
+            "history_mask": torch.ones(5, 5, dtype=torch.bool),
+        }
+        with patch(
+            "research_a.online.policy.physical_targets", return_value=(None, [])
+        ):
+            row = p.update(net, self.geo, b, torch.zeros(5, 3), None)
+        self.assertEqual(row["critic_steps"], 20)
+        self.assertEqual(p.updates, 1)
+        state = next(iter(p.critic_opts[1].state.values()))
+        self.assertEqual(state["step"].item(), 20)
+
+    def test_imagined_critic_bypasses_physical_label_gate(self):
+        from unittest.mock import patch
+
+        policy = Policy(
+            ColdActor(linear_actions=True), self.joints, imagined_critic=True
+        )
+        policy.critic_epochs = 5
+        policy.bootstrap = 0.0
+        model = DynamicsMLP((32, 32))
+        model.y_scale.fill_(0.005)
+        b = {
+            "state": self.state[:, None],
+            "previous": self.joints.default.expand(5, 1, 29),
+            "history": torch.randn(5, 5, 96),
+            "history_mask": torch.ones(5, 5, dtype=torch.bool),
+        }
+        with patch("research_a.online.policy.physical_targets") as physical:
+            row = policy.update(model, self.geo, b, torch.zeros(5, 3), None)
+        physical.assert_not_called()
+        self.assertEqual(row["physical_weight"], 0.0)
+        self.assertEqual(row["terminal_grad_scale"], 1.0)
+        self.assertEqual(row["critic_steps"], 20)
+        self.assertGreater(row["actor_grad"], 0)
+        self.assertTrue(all(parameter.grad is None for parameter in model.parameters()))
+
     def test_frames_and_involution(self):
         target = torch.randn(5, 29)
         x = frame(unpack(self.state), self.joints.default, target)

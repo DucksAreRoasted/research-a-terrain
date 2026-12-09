@@ -7,9 +7,9 @@ from pathlib import Path
 import torch
 import warp as wp
 
-from research_a.models.rollout import advance, heading, mv, unpack
+from research_a.models.rollout import heading, mv, unpack
 from research_a.online.collector import ColdActor, proprioception
-from research_a.online.dynamics import FlatGeometry, new_model
+from research_a.online.dynamics import FlatGeometry, dynamics_step, new_model
 from research_a.online.env import FlatG1
 from research_a.online.policy import frame
 from research_a.online.replay import FRAME, HISTORY, HORIZON
@@ -70,8 +70,7 @@ def run(env, actor, model, geo, prefix, prefix_speed, seed):
         physical, _, fall, _ = env.step(action)
         if fall.any():
             raise RuntimeError("Fall inside the paired command window")
-        delta = model(geo.features(state, target, previous))
-        state = advance(state, delta[:, :70])
+        state, _, _ = dynamics_step(model, geo, state, target, previous)
         previous = target
         imagined = torch.cat(
             (imagined[:, 1:], frame(state, env.joints.default, target)[:, None]), 1
@@ -98,12 +97,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path, nargs="+")
     args = parser.parse_args()
-    env = FlatG1(256)
-    geo = FlatGeometry(env.model, env.device)
-    actor = ColdActor().to(env.device).eval()
-    model = new_model(env.device).eval()
     for path in args.checkpoint:
         snapshot = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        config = snapshot["config"]
+        env = FlatG1(256, config=config)
+        geo = FlatGeometry(env.model, env.device)
+        actor = ColdActor(config=config).to(env.device).eval()
+        model = new_model(env.device, config).eval()
         actor.load_state_dict(snapshot["actor"])
         model.load_state_dict(snapshot["model"])
         for speed in (0.0, 0.2):

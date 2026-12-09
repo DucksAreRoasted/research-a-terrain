@@ -7,12 +7,13 @@ from pathlib import Path
 import torch
 import warp as wp
 
-from research_a.models.rollout import advance, unpack
+from research_a.models.rollout import unpack
 from research_a.online.collector import ColdActor, proprioception
-from research_a.online.dynamics import FlatGeometry, new_model
+from research_a.online.dynamics import FlatGeometry, dynamics_step, new_model
 from research_a.online.env import FlatG1
 from research_a.online.policy import balance_cost, reward
 from research_a.online.replay import FRAME, HISTORY
+from research_a.online.tgi_flat import FlatReward
 
 # A pass only opens development at that horizon, under this perturbation scale.
 MIN_AGREEMENT = 0.60
@@ -21,8 +22,24 @@ DIRECTIONS = 4
 BRANCHES = 1 + 2 * DIRECTIONS
 
 
-def run(model, actor, env, geo, prefix, speed, scale, horizons):
+def run(
+    model,
+    actor,
+    env,
+    geo,
+    prefix,
+    speed,
+    scale,
+    horizons,
+    *,
+    flat_reward=None,
+    landing=False,
+):
     env.reset()
+    if landing:
+        # Paired rollouts start just above the floor with a downward velocity.
+        env.qpos[:, 2] += 0.04
+        env.qvel[:, 2] = -0.4
     n = env.num_envs
     command = env.qpos.new_zeros(n, 3)
     command[:, 0] = speed
@@ -43,13 +60,23 @@ def run(model, actor, env, geo, prefix, speed, scale, horizons):
         )
         return u.repeat_interleave(BRANCHES, 0)
 
+    loaded = torch.zeros((n, 2), device=env.device, dtype=torch.bool)
+
+    def update_contact():
+        nonlocal loaded
+        for load in env.loads.unbind(1):
+            loaded = torch.where(loaded, load > 10, load >= 35)
+
     for _ in range(prefix):
         initial, previous, fall, _ = env.step(nominal())
+        if flat_reward is not None:
+            update_contact()
         if fall.any():
             raise RuntimeError("Premature fall in the common prefix")
     # Copy the nominal solver state too. Parallel contacts can diverge in the prefix.
     for v in (env.qpos, env.qvel, wp.to_torch(env.sim.wp_data.qacc_warmstart)):
         v.copy_(v[::BRANCHES].repeat_interleave(BRANCHES, 0))
+    loaded.copy_(loaded[::BRANCHES].repeat_interleave(BRANCHES, 0))
     initial = env.state()
     state = unpack(initial)
     truth = initial.new_zeros(n)
@@ -65,18 +92,35 @@ def run(model, actor, env, geo, prefix, speed, scale, horizons):
         offsets = torch.cat(
             [torch.zeros_like(direction[:, :1]), direction, -direction], 1
         )
+        prior = previous
         initial, previous, fall, _ = env.step(base + offsets.flatten(0, 1))
-        truth += live * (reward(unpack(initial), command) - 2 * fall.float())
-        live = live & ~fall
         target = previous.detach().requires_grad_()
         actions.append(target)
-        features = geo.features(state, target, previous_model)
-        state = advance(state, model(features)[:, :70])
-        previous_model = target
-        failed = (state[0][:, 2] < 0.5) | (state[1][:, 2, 2] < 0.65)
-        forecast = forecast + predicted_live * (
-            reward(state, command) - 2 * failed.float()
+        state, out, force = dynamics_step(
+            model,
+            geo,
+            state,
+            target,
+            previous_model,
+            with_force=flat_reward is not None and flat_reward.impact,
         )
+        failed = (state[0][:, 2] < 0.5) | (state[1][:, 2, 2] < 0.65)
+        if flat_reward is None:
+            actual_reward = reward(unpack(initial), command) - 2 * fall.float()
+            forecast_reward = reward(state, command) - 2 * failed.float()
+        else:
+            update_contact()
+            measured = env.foot_forces.mean(1) if flat_reward.impact else None
+            actual_reward = flat_reward(
+                unpack(initial), command, loaded.float(), previous, prior, measured
+            )
+            forecast_reward = flat_reward(
+                state, command, out[:, 70:72].sigmoid(), target, previous_model, force
+            )
+        truth += live * actual_reward
+        live = live & ~fall
+        forecast = forecast + predicted_live * forecast_reward
+        previous_model = target
         predicted_live = predicted_live & ~failed
         if t + 1 not in horizons:
             continue
@@ -144,21 +188,44 @@ def main():
     p.add_argument("--seed", type=int, default=1903)
     p.add_argument("--scale", type=float, default=0.05)
     p.add_argument("--horizon", type=int, choices=(8, 16, 32), default=8)
+    p.add_argument(
+        "--landing", action="store_true", help="Stress test descending starts"
+    )
     args = p.parse_args()
     horizons = [h for h in (1, 4, 8, 16, 32) if h <= args.horizon]
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     torch.manual_seed(args.seed)
-    env = FlatG1(STARTS * BRANCHES)
-    model = new_model(env.device).requires_grad_(False)
-    actor = ColdActor().to(env.device).requires_grad_(False)
+    config = checkpoint["config"]
+    tgi_flat = config.get("reward") == "tgi_flat_v1"
+    env = FlatG1(STARTS * BRANCHES, config=config, foot_sensors=tgi_flat)
+    model = new_model(env.device, config).requires_grad_(False)
+    env.joints.linear_actions = checkpoint["config"].get("linear_actions", False)
+    actor = ColdActor(config=config).to(env.device).requires_grad_(False)
     model.load_state_dict(checkpoint["model"])
     actor.load_state_dict(checkpoint["actor"])
     geo = FlatGeometry(env.model, env.device)
+    flat_reward = (
+        FlatReward(geo, env.joints, impact=config.get("impact", False))
+        if tgi_flat
+        else None
+    )
     rows = []
-    for speed in (0.0, 0.2):
-        for prefix in (5, 20, 40):
+    speeds = (0.0, 0.3, 0.5) if tgi_flat else (0.0, 0.2)
+    for speed in speeds:
+        for prefix in (0,) if args.landing else (5, 20, 40):
             rows.extend(
-                run(model, actor, env, geo, prefix, speed, args.scale, horizons)
+                run(
+                    model,
+                    actor,
+                    env,
+                    geo,
+                    prefix,
+                    speed,
+                    args.scale,
+                    horizons,
+                    flat_reward=flat_reward,
+                    landing=args.landing,
+                )
             )
     for row in rows:
         print(json.dumps(row))

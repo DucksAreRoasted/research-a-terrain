@@ -3,7 +3,10 @@
 import torch
 from torch import nn
 
+from research_a.models.rollout import unpack
+from research_a.online.normalization import HistoryNorm
 from research_a.online.replay import FRAME, HISTORY, OnlineReplay
+from research_a.online.tgi_flat import update_commands
 from research_a.robots.g1 import SIM_DT
 
 PROFILES = {"laptop_5070": (256, 128), "server_l40": (4096, 2048)}
@@ -33,8 +36,14 @@ def proprioception(state, default, previous):
 
 
 class ColdActor(nn.Module):
-    def __init__(self):
+    def __init__(self, *, linear_actions=False, config=None):
         super().__init__()
+        config = config or {}
+        self.linear_actions = config.get("linear_actions", linear_actions)
+        self.tgi_optim = config.get("tgi_optim", False)
+        self.action_noise = config.get("action_noise", 0.08)
+        self.imag_noise = config.get("imag_noise", 0.08)
+        self.norm = HistoryNorm() if config.get("normalize") else None
         self.net = nn.Sequential(
             nn.Linear(HISTORY * (FRAME + 1) + 3, 512),
             nn.ELU(),
@@ -45,47 +54,91 @@ class ColdActor(nn.Module):
             nn.Linear(128, 29),
         )
 
+        if self.norm is not None:
+            with torch.no_grad():
+                self.net[-1].weight.mul_(0.01)
+                self.net[-1].bias.zero_()
+
     def mean(self, history, mask, command):
+        if self.norm is not None:
+            return self.net(self.norm(history, mask, command))
         x = torch.cat((history.flatten(1), mask.to(history.dtype), command), 1)
         return self.net(x)
 
+    def transform(self, action):
+        return action if self.linear_actions else action.tanh()
+
     def forward(self, history, mask, command, epsilon):
-        return torch.tanh(self.mean(history, mask, command) + 0.08 * epsilon)
+        return self.transform(
+            self.mean(history, mask, command) + self.action_noise * epsilon
+        )
 
 
 class Collector:
-    def __init__(self, env, actor, *, seed=108, capacity=200):
+    def __init__(self, env, actor, *, seed=108, capacity=200, course=None, depth=None):
         if env.loads is None or env.steps.any():
             raise ValueError("Start at reset with foot_sensors=True")
         self.env = env
         self.actor = actor
+        env.joints.linear_actions = actor.linear_actions
         n = env.num_envs
         self.replay = OnlineReplay(n, env.device, capacity)
         self.generator = torch.Generator(device=env.device).manual_seed(seed)
         self.history = env.qpos.new_zeros(n, HISTORY, FRAME)
         self.command = env.qpos.new_zeros(n, 3)
+        self.flat_reward = None
+        self.course = course
+        if depth is not None and course is None:
+            raise ValueError("Depth collection requires course geometry")
+        self.depth = depth
+        self.heading_target = env.qpos.new_zeros(n)
         self.lag = torch.arange(HISTORY - 1, -1, -1, device=env.device)
         self.active = torch.zeros(n, 2, device=env.device, dtype=torch.bool)
 
     @torch.no_grad()
-    def collect(self, steps=5, policy_version=0):
+    def collect(self, steps=5, policy_version=0, *, update_norm=True):
         if steps < 1:
             raise ValueError("Expected a positive number of transitions")
         e = self.env
         stats = e.steps.new_zeros(4)
         for _ in range(steps):
             state = e.state()
+            if self.flat_reward is not None:
+                update_commands(
+                    self.command, self.heading_target, state, e.steps, self.generator
+                )
+            extras = {}
+            if self.course is not None:
+                course_state = unpack(state)
+                self.command.copy_(self.course.command(course_state))
             previous = e.joints.from_controls(e.ctrl)
             frame = proprioception(state, e.joints.default, previous)
             self.history = self.history.roll(-1, 1)
             self.history[:, -1] = frame
             mask = e.steps[:, None] >= self.lag
             eps = torch.randn(e.ctrl.shape, device=e.device, generator=self.generator)
-            action = self.actor(self.history, mask, self.command, eps)
-            noise = torch.empty_like(action).uniform_(
-                -0.02, 0.02, generator=self.generator
-            )
-            raw = action + noise
+            if self.course is None:
+                action = self.actor(self.history, mask, self.command, eps)
+            else:
+                if self.depth is None:
+                    terrain = self.course.actor_features(course_state)
+                else:
+                    terrain = self.depth.observe(
+                        state, e.steps, e.episode, self.replay.count
+                    )
+                    extras["terrain_observation"] = terrain
+                mean = self.actor.mean(self.history, mask, self.command, terrain)
+                action = self.actor.transform(mean + self.actor.action_noise * eps)
+            if self.actor.norm is not None and update_norm:
+                self.actor.norm.observe(frame, self.command)
+            if self.actor.tgi_optim:
+                noise = torch.zeros_like(action)
+                raw = action.clamp(-10, 10)
+            else:
+                noise = torch.empty_like(action).uniform_(
+                    -0.02, 0.02, generator=self.generator
+                )
+                raw = action + noise
             requested = e.joints.default + 0.25 * raw
             successor, target, fallen, timeout = e.step(raw)
             if not (torch.isfinite(successor).all() & torch.isfinite(e.loads).all()):
@@ -93,7 +146,21 @@ class Collector:
             before = self.active
             for load in e.loads.unbind(1):
                 self.active = torch.where(self.active, load > 10, load >= 35)
+            if e.foot_forces is not None:
+                extras["foot_force"] = e.foot_forces.mean(1)
+                if not torch.isfinite(extras["foot_force"]).all():
+                    raise FloatingPointError("Invalid foot forces")
+            if self.flat_reward is not None:
+                extras["flat_reward"] = self.flat_reward(
+                    unpack(successor),
+                    self.command,
+                    self.active.float(),
+                    target,
+                    previous,
+                    extras.get("foot_force"),
+                )
             self.replay.append(
+                **extras,
                 state=state,
                 next_state=successor,
                 episode=e.episode,

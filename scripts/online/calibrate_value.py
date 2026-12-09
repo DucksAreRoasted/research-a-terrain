@@ -21,7 +21,11 @@ def calibrate(snapshot, seed):
     replay.count = snapshot["count"]
     replay.generation.copy_(snapshot["generation"])
     replay.data = {k: v.cuda() for k, v in snapshot["replay"].items()}
-    p = Policy(ColdActor().cuda(), JointTargets(flat_model(), "cuda"))
+    config = snapshot["config"]
+    p = Policy(
+        ColdActor(config=config).cuda(),
+        JointTargets(flat_model(), "cuda", tgi_pose=config.get("tgi_pose", False)),
+    )
     p.load_state_dict(snapshot["policy"])
     rng = torch.Generator(device="cuda").manual_seed(seed)
     before = check_value(p.critic, replay, seed + 1, monitor=True)

@@ -21,12 +21,13 @@ STEPS = 250
 
 
 @torch.no_grad()
-def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
+def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS, speeds=SPEEDS):
     torch.manual_seed(checkpoint["config"]["seed"])
-    initial = ColdActor().cuda()
+    linear = checkpoint["config"].get("linear_actions", False)
+    initial = ColdActor(config=checkpoint["config"]).cuda()
     actors = [initial]
     for weights in [checkpoint["actor"], checkpoint["policy"]["ema"]]:
-        actor = ColdActor().cuda()
+        actor = ColdActor(config=checkpoint["config"]).cuda()
         actor.load_state_dict(weights)
         actors.append(actor)
     probes = probes or {}
@@ -36,16 +37,17 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
         raise ValueError("Evaluation exceeds the physical episode limit")
     modes = (*MODES, *probes)
     actors.extend(factory(actors[1]) for factory in probes.values())
-    size = REPEATS * len(SPEEDS)
-    e = FlatG1(len(modes) * size, foot_sensors=True)
+    size = REPEATS * len(speeds)
+    e = FlatG1(len(modes) * size, foot_sensors=True, config=checkpoint["config"])
+    e.joints.linear_actions = linear
     geo = FlatGeometry(e.model, e.device)
     rng = torch.Generator(device=e.device).manual_seed(seed)
     # Shared initial velocity perturbations. Row 0 is the exact default reset.
     disturbance = torch.randn(REPEATS, 2, device=e.device, generator=rng) * 0.01
     disturbance[0] = 0
-    e.qvel[:, :2] = disturbance.repeat(len(modes) * len(SPEEDS), 1)
+    e.qvel[:, :2] = disturbance.repeat(len(modes) * len(speeds), 1)
     command = e.qpos.new_zeros(size, 3)
-    command[:, 0] = e.qpos.new_tensor(SPEEDS).repeat_interleave(REPEATS)
+    command[:, 0] = e.qpos.new_tensor(speeds).repeat_interleave(REPEATS)
     hist = e.qpos.new_zeros(e.num_envs, HISTORY, FRAME)
     lag = torch.arange(HISTORY - 1, -1, -1, device=e.device)
     prev = e.joints.from_controls(e.ctrl)
@@ -63,7 +65,7 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
     terminal = e.qpos.new_zeros(e.num_envs, 3)
     # Change only the command while keeping the entire observation fixed.
     alternate = command.clone()
-    alternate[:, 0] = SPEEDS[1] - command[:, 0]
+    alternate[:, 0] = torch.where(command[:, 0] == 0, speeds[1], 0.0)
     response = e.qpos.new_zeros(e.num_envs)
     torque = wp.to_torch(e.sim.wp_data.qfrc_actuator)[:, 6:]
     for t in range(steps_limit):
@@ -72,8 +74,8 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
         mask = (lag <= t).expand(size, -1)
         actions = [torch.zeros_like(prev[:size])]
         for net, h in zip(actors, hist.chunk(len(modes))[1:], strict=True):
-            actions.append(net.mean(h, mask, command).tanh())
-            other = net.mean(h, mask, alternate).tanh()
+            actions.append(initial.transform(net.mean(h, mask, command)))
+            other = initial.transform(net.mean(h, mask, alternate))
             idx = len(actions) - 1
             ids = slice(idx * size, (idx + 1) * size)
             response[ids] += (other - actions[-1]).abs().mean(1) * alive[ids]
@@ -123,7 +125,7 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS):
     if not torch.isfinite(sums).all():
         raise FloatingPointError("Nonfinite physical evaluation")
     for i, name in enumerate(modes):
-        for j, speed in enumerate(SPEEDS):
+        for j, speed in enumerate(speeds):
             start = i * size + j * REPEATS
             ids = slice(start, start + REPEATS)
             steps, err, vx, slip, count, power = sums[ids].sum(0).tolist()
@@ -170,12 +172,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--steps", type=int, default=STEPS)
+    p.add_argument("--extended", action="store_true", help="Also test 0.5 and 1 m/s")
     p.add_argument("--seed", type=int, default=2741)
     args = p.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     if not STEPS <= args.steps <= 1000:
         p.error("Gate evaluation requires 250–1000 control steps")
-    rows = list(evaluate(checkpoint, seed=args.seed, steps_limit=args.steps))
+    speeds = SPEEDS + (0.5, 1.0) if args.extended else SPEEDS
+    rows = list(
+        evaluate(checkpoint, seed=args.seed, steps_limit=args.steps, speeds=speeds)
+    )
     for row in rows:
         print(json.dumps(dict(row, steps=args.steps, seed=args.seed), allow_nan=False))
     print(json.dumps({"flat_gate": flat_gate(rows)}))
