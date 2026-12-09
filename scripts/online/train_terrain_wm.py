@@ -16,6 +16,7 @@ from research_a.online.collector import Collector, proprioception
 from research_a.online.course_depth import CourseDepth
 from research_a.online.course_reward import TerrainReward, touchdown_event
 from research_a.online.dynamics import dynamics_step, new_model, training_losses, update
+from research_a.online.footholds import OnlineFootholdTrainer
 from research_a.online.gpu_course_depth import FixedImaginedDepth, GpuCourseDepth
 from research_a.online.low_step import StepActor
 from research_a.online.optimization import tgi_optimizers
@@ -35,6 +36,9 @@ from research_a.terrains.geometry import KINDS
 def course_survival(geo, following):
     p, r, _, velocity, motion, _ = following
     cross_track = geo.terrain.lateral(p[:, 1])
+    if getattr(getattr(geo, "reward", None), "tgi", False):
+        inside = (25 * (HALF_WIDTH - cross_track.abs())).sigmoid()
+        return (1 - geo.reward.termination(following, soft=True)) * inside
     height, supported = geo.terrain.query(p[:, :2])
     clearance = p[:, 2] - torch.where(supported, height, 0)
     survival = (60 * (clearance - 0.43)).sigmoid() * (
@@ -78,9 +82,13 @@ def observation(actor, geo, state, history, mask, terrain=None):
 
 
 def imagined_step(
-    actor, critic, wm, geo, joints, state, history, mask, previous, terrain, noise
+    actor, critic, wm, geo, joints, state, history, mask, previous, terrain, noise, before=None
 ):
-    command, terrain, features = observation(actor, geo, state, history, mask, terrain)
+    if actor.tgi_feedback:
+        command = geo.command(state)
+        features = geo.reward.critic_features(state, before, command)
+    else:
+        command, terrain, features = observation(actor, geo, state, history, mask, terrain)
     value = critic(features).squeeze(-1)
     mean = actor.mean(history, mask, command, terrain)
     action = actor.transform(mean + actor.imag_noise * noise).clamp(-10, 10)
@@ -126,12 +134,14 @@ def imagined_loss(
     rewards, alive, values, recorded, symmetry = [], [], [], [], []
     before = batch["contact"][:, 0]
     events = []
+    value_contact = before
     for _ in range(horizon):
         terrain = depth(state) if depth is not None else None
         noise = torch.randn(
             (len(history), 29), device=history.device, dtype=history.dtype
         )
         inputs = history.detach(), mask, geo.command(state).detach()
+        contact_input = (value_contact,) if actor.tgi_feedback else ()
         state, previous, history, mask, value, features, reward, survival, terrain, contact, missing = (
             step(
                 actor,
@@ -145,6 +155,7 @@ def imagined_loss(
                 previous,
                 terrain,
                 noise,
+                *contact_input,
             )
         )
         values.append(value)
@@ -153,17 +164,26 @@ def imagined_loss(
         alive.append(survival)
         symmetry.append((*inputs, terrain.detach()))
         events.append(touchdown_event(before, contact, missing))
+        value_contact = contact
         before = contact.detach()
 
     terrain = depth(state) if depth is not None else None
-    values.append(
-        critic(observation(actor, geo, state, history, mask, terrain)[2]).squeeze(-1)
-    )
+    if actor.tgi_feedback:
+        final_features = geo.reward.critic_features(state, value_contact, geo.command(state))
+    else:
+        final_features = observation(actor, geo, state, history, mask, terrain)[2]
+    values.append(critic(final_features).squeeze(-1))
     total, labels = flat_returns(rewards, alive, values, events)
     h, mask, cmd, terrain = [torch.cat(xs) for xs in zip(*symmetry, strict=True)]
     ids = torch.randint(len(h), (min(len(h), 4096),), device=h.device)
     h, mask, cmd, terrain = h[ids], mask[ids], cmd[ids], terrain[ids]
-    flipped = terrain.reshape(-1, 2, 7, 5).flip(-1).flatten(1)
+    if actor.tgi_feedback:
+        feet = terrain.reshape(-1, 2, 51).flip(1)
+        centers = torch.stack((feet[..., 0], -feet[..., 1]), -1)
+        patches = feet[..., 2:].reshape(-1, 2, 7, 7).flip(-1).flatten(2)
+        flipped = torch.cat((centers, patches), -1).flatten(1)
+    else:
+        flipped = terrain.reshape(-1, 2, 7, 5).flip(-1).flatten(1)
     original = actor.mean(h, mask, cmd, terrain)
     mirrored = actor.mean(mirror.observations(h), mask, cmd * mirror.command, flipped)
     loss = -total.mean() + 2.0 * (mirrored - mirror.action(original)).square().mean()
@@ -192,8 +212,11 @@ class CourseActorGraph:
             target.copy_(batch[key])
         for key, target in self.prefix.items():
             target.copy_(getattr(depth, key))
-        initial, _ = depth.sensor.features(unpack(batch["state"][:, 0]), depth.refs)
-        torch.testing.assert_close(initial, depth.recorded, atol=0, rtol=0)
+        # Online FPM intentionally queries with current weights at replay starts.
+        if not depth.sensor.fpm_online:
+            initial, _ = depth.sensor.features(unpack(batch["state"][:, 0]), depth.refs)
+            torch.testing.assert_close(initial, depth.recorded, atol=0, rtol=0)
+            depth.sensor.paired_starts += len(initial)
 
         def rollout():
             fixed = FixedImaginedDepth(depth.sensor, *self.prefix.values())
@@ -228,9 +251,8 @@ class CourseActorGraph:
             outputs = self.outputs
         loss, features, labels, event_rate, valid, exposures = outputs
         depth.sensor.valid += valid
-        depth.sensor.total += (self.horizon + 1) * len(initial) * 35
+        depth.sensor.total += (self.horizon + 1) * len(self.batch["state"]) * depth.sensor.probes
         depth.sensor.imagined_exposures += int(exposures)
-        depth.sensor.paired_starts += len(initial)
         return loss, features, labels, event_rate
 
 
@@ -239,7 +261,7 @@ class Imagination:
         self.actor, self.wm, self.geo, self.joints = actor, wm, geo, joints
         self.ema = copy.deepcopy(actor).requires_grad_(False)
         self.mirror = Mirror(joints)
-        width = (FRAME + 1) * HISTORY + 3 + 70
+        width = 189 if actor.tgi_feedback else (FRAME + 1) * HISTORY + 3 + 70
         self.critic = nn.Sequential(
             nn.Linear(width, 256),
             nn.ELU(),
@@ -339,8 +361,13 @@ def evaluate(
     repeats=1,
     actor_observation="truth",
     pstm_backend="gpu",
-    query_layout="pelvis", fpm_weights=None,
+    query_layout="pelvis",
+    fpm_weights=None,
+    fpm_online=False,
+    fpm_active=True,
 ):
+    if fpm_online and not fpm_active and query_layout != "tgi":
+        query_layout = "feet"
     outcomes = []
     for row in rows:
         atlas = TerrainCourse(course_specs("validation", [row]))
@@ -348,14 +375,19 @@ def evaluate(
             len(KINDS) * repeats, config, atlas, max_steps=max_steps, seed=seed
         )
         geo = CourseGeometry(e.model, e.device, e.surface)
-        reward_fn = TerrainReward(geo, e.joints) if actor.fused else None
-        sensor_type = GpuCourseDepth if pstm_backend == "gpu" else CourseDepth
-        sensor = (
-            (sensor_type(atlas, e.num_envs, e.device, replay_capacity=0, query_layout=query_layout, fpm_weights=fpm_weights, command=geo.command)
-             if pstm_backend == "gpu" else sensor_type(atlas, e.num_envs, e.device, replay_capacity=0))
-            if actor_observation == "pstm"
-            else None
-        )
+        reward_fn = e.feedback_reward or (TerrainReward(geo, e.joints) if actor.fused else None)
+        sensor = None
+        if actor_observation == "pstm":
+            if pstm_backend == "gpu":
+                sensor = GpuCourseDepth(
+                    atlas, e.num_envs, e.device, replay_capacity=0,
+                    query_layout=query_layout, fpm_weights=fpm_weights,
+                    command=geo.command, fpm_online=fpm_online,
+                )
+                if fpm_online and fpm_active:
+                    sensor.fpm_active.fill_(True)
+            else:
+                sensor = CourseDepth(atlas, e.num_envs, e.device, replay_capacity=0)
         history = e.qpos.new_zeros(e.num_envs, HISTORY, FRAME)
         lag = torch.arange(HISTORY - 1, -1, -1, device=e.device)
         active = torch.ones(e.num_envs, device=e.device, dtype=torch.bool)
@@ -380,7 +412,9 @@ def evaluate(
                 if sensor is not None
                 else None
             )
-            command, terrain, _ = observation(actor, geo, state, history, mask, terrain)
+            command = geo.command(state)
+            if terrain is None:
+                terrain = geo.actor_features(state)
             mean = actor.mean(history, mask, command, terrain)
             following, target, failed, terminal = e.step(
                 actor.transform(mean).clamp(-10, 10)
@@ -465,10 +499,10 @@ def main():
     )
     parser.add_argument("--profile-phases", action="store_true")
     parser.add_argument(
-        "--actor-observation", choices=("truth", "pstm"), default="truth"
+        "--actor-observation", choices=("truth", "pstm")
     )
     parser.add_argument("--pstm-backend", choices=("gpu", "reference"), default="gpu")
-    parser.add_argument("--query-layout", choices=("pelvis","feet","fpm"), default="pelvis")
+    parser.add_argument("--query-layout", choices=("pelvis","feet","fpm","tgi"))
     parser.add_argument("--freeze-wm", action="store_true")
     parser.add_argument("--reset-terrain-heads", action="store_true")
     parser.add_argument(
@@ -476,8 +510,26 @@ def main():
         help="Frozen pre-action foothold predictor from pretrain_footholds or calibrate_footholds. "
              "A terrain checkpoint can supply its embedded FPM.",
     )
+    parser.add_argument("--fpm-online", action="store_true", help="Train root-frame FPM on physical replay")
+    parser.add_argument("--fpm-bootstrap", type=int)
+    parser.add_argument("--fpm-label-every", type=int, default=25)
+    parser.add_argument("--fpm-steps", type=int, default=8)
+    parser.add_argument("--fpm-batch", type=int, default=4096)
     args = parser.parse_args()
-    if args.query_layout in ("feet","fpm") and (args.actor_observation != "pstm" or args.pstm_backend != "gpu"):
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    source_tgi = bool(checkpoint["config"].get("tgi_feedback"))
+    if args.fpm_bootstrap is None:
+        args.fpm_bootstrap = checkpoint.get("run", {}).get("fpm_bootstrap", 1500) if source_tgi else 1500
+    if args.query_layout is None:
+        args.query_layout = "pelvis" if args.actor_observation is not None and not source_tgi else "tgi"
+    tgi = args.query_layout == "tgi"
+    args.actor_observation = args.actor_observation or ("pstm" if tgi else "truth")
+    args.fpm_online |= tgi
+    if args.fpm_online and args.query_layout not in ("tgi", "fpm"):
+        parser.error("--fpm-online requires --query-layout fpm")
+    if args.fpm_bootstrap < 0 or min(args.fpm_label_every, args.fpm_steps, args.fpm_batch) < 1:
+        parser.error("Invalid FPM schedule")
+    if args.query_layout in ("feet","fpm","tgi") and (args.actor_observation != "pstm" or args.pstm_backend != "gpu"):
         parser.error("Foot windows require GPU PSTM")
     if args.compile_wm and args.wm_backend not in (None, "compile"):
         parser.error("--compile-wm is an alias for --wm-backend compile")
@@ -506,18 +558,18 @@ def main():
 
     torch.set_float32_matmul_precision("high")
     torch.manual_seed(args.seed)
-    checkpoint = torch.load(
-        args.checkpoint, map_location="cpu", weights_only=True, mmap=True
-    )
+    source_online = bool(checkpoint.get("run", {}).get("fpm_online", False))
     fpm_weights = None
-    if args.query_layout == "fpm":
+    if args.query_layout in ("tgi", "fpm"):
         if args.fpm_weights:
             fpm_weights = torch.load(args.fpm_weights, map_location="cpu", weights_only=True)
-        else:
+        elif source_online == args.fpm_online:
             fpm_weights = checkpoint.get("fpm")
-        if fpm_weights is None:
-            parser.error("Supply --fpm-weights or a checkpoint containing FPM weights")
-    config = checkpoint["config"]
+        if not args.fpm_online and fpm_weights is None:
+            parser.error("Supply pelvis-heading FPM weights or use --fpm-online")
+        if fpm_weights is not None and ("norm.count" in fpm_weights) != args.fpm_online:
+            parser.error("FPM checkpoint coordinate frame does not match --fpm-online")
+    config = dict(checkpoint["config"], tgi_feedback=tgi)
     course_source = "run" in checkpoint and "ema" in checkpoint
     iteration = (
         checkpoint["run"]["initial_iteration"]
@@ -526,6 +578,8 @@ def main():
     )
     if config.get("stage") != "E6" or iteration != 5000:
         parser.error("Use E6 5k or a terrain checkpoint derived from E6 5k")
+    if args.fpm_online and not config.get("force_head"):
+        parser.error("Online FPM requires per-foot 3D force sensors")
     args.output.mkdir(parents=True, exist_ok=False)
     run = {
         **vars(args),
@@ -551,17 +605,16 @@ def main():
         seed=args.seed,
     )
     geo = CourseGeometry(env.model, env.device, env.surface)
-    geo.reward = TerrainReward(geo, env.joints)
+    geo.reward = env.feedback_reward or TerrainReward(geo, env.joints)
     weights = dict(checkpoint["ema"] if course_source else checkpoint["policy"]["ema"])
-    keep_skip = "terrain_residual.weight" in weights and not args.reset_terrain_heads
+    keep_skip = "terrain_residual.weight" in weights and not args.reset_terrain_heads and not tgi
     config = dict(config, course_fused_actor=True, course_legacy_skip=keep_skip)
     actor = StepActor(config).to(env.device)
     old = weights["net.0.weight"]
-    if old.shape[1] == actor.net[0].in_features - 70:
-        weights["net.0.weight"] = nn.functional.pad(old, (0, 70))
-    elif args.reset_terrain_heads:
-        weights["net.0.weight"] = old.clone()
-        weights["net.0.weight"][:, -70:] = 0
+    width = 102 if tgi else 70
+    proprio_width = actor.net[0].in_features - width
+    if old.shape[1] == proprio_width or source_tgi != tgi or args.reset_terrain_heads:
+        weights["net.0.weight"] = nn.functional.pad(old[:, :proprio_width], (0, width))
     if not keep_skip:
         weights.pop("terrain_residual.weight", None)
         weights.pop("terrain_residual.bias", None)
@@ -570,7 +623,7 @@ def main():
     model.load_state_dict(checkpoint["model"])
     wm_opts = tgi_optimizers(model, "world", args.wm_lr)
     policy = Imagination(actor, model, geo, env.joints, args)
-    if course_source and checkpoint["config"].get("course_fused_actor") and not args.reset_terrain_heads:
+    if course_source and source_tgi == tgi and checkpoint["config"].get("course_fused_actor") and not args.reset_terrain_heads:
         policy.critic.load_state_dict(checkpoint["critic"])
     depth = None
     if args.actor_observation == "pstm":
@@ -581,11 +634,22 @@ def main():
                 env.device,
                 actor_batch=args.actor_batch,
                 horizon=args.actor_horizon, query_layout=args.query_layout, fpm_weights=fpm_weights, command=geo.command,
+                fpm_online=args.fpm_online,
             )
         else:
             depth = CourseDepth(atlas, args.envs, env.device)
     collector = Collector(env, actor, seed=args.seed + 1, course=geo, depth=depth)
     rng = torch.Generator(device=env.device).manual_seed(args.seed + 2)
+    fpm_trainer = OnlineFootholdTrainer(depth.predictor) if args.fpm_online else None
+    fpm_offset = checkpoint["fpm_round"] if source_online and not args.fpm_weights else 0
+    if fpm_trainer and source_online and not args.fpm_weights:
+        fpm_trainer.optimizer.load_state_dict(checkpoint["fpm_optimizer"])
+    fpm_active = args.fpm_bootstrap == 0 or fpm_offset > args.fpm_bootstrap
+    if fpm_trainer:
+        depth.fpm_active.fill_(fpm_active)
+        fpm_weights = depth.predictor.state_dict()
+    fpm_rng = torch.Generator(device=env.device).manual_seed(args.seed + 4)
+
     wm_graph = args.wm_backend == "cuda-graph"
     wm_loss = training_losses
     if args.wm_backend != "eager":
@@ -607,6 +671,7 @@ def main():
                     args.seed + 3,
                     actor_observation=args.actor_observation,
                     pstm_backend=args.pstm_backend, query_layout=args.query_layout, fpm_weights=fpm_weights,
+                    fpm_online=args.fpm_online, fpm_active=fpm_active,
                 ),
                 indent=2,
             )
@@ -619,6 +684,10 @@ def main():
     with (args.output / "metrics.jsonl").open("w", buffering=1) as log:
         for iteration in range(1, args.rounds + 1):
             phase_start = perf_counter()
+            if fpm_trainer:
+                fpm_round = fpm_offset + iteration
+                fpm_active = fpm_round > args.fpm_bootstrap
+                depth.fpm_active.fill_(fpm_active)
             stats = collector.collect(
                 args.steps, policy_version=actor_updates, update_norm=False
             )
@@ -655,6 +724,16 @@ def main():
                         strict=True,
                     )
                 )
+            if fpm_trainer:
+                row["fpm_active"] = fpm_active
+                if min(collector.replay.count, collector.replay.capacity) > 100:
+                    if fpm_trainer.starts is None or (fpm_round - 1) % args.fpm_label_every == 0:
+                        fpm_trainer.refresh(collector.replay, geo)
+                    fpm_loss = fpm_trainer.update(
+                        collector.replay, args.fpm_batch, args.fpm_steps, fpm_rng
+                    )
+                    if fpm_loss is not None:
+                        row["fpm_loss"] = fpm_loss.item()
             if (losses or args.freeze_wm) and iteration > args.wm_warmup:
                 starts = collector.replay.sample(
                     args.actor_batch, generator=rng, starts_only=True
@@ -701,6 +780,8 @@ def main():
                     dict(
                         round=iteration,
                         fpm=fpm_weights,
+                        fpm_round=fpm_offset + iteration if fpm_trainer else 0,
+                        fpm_optimizer=fpm_trainer.optimizer.state_dict() if fpm_trainer else None,
                         config=config,
                         run=run,
                         model=model.state_dict(),
@@ -725,6 +806,7 @@ def main():
                     args.seed + 3,
                     actor_observation=args.actor_observation,
                     pstm_backend=args.pstm_backend, query_layout=args.query_layout, fpm_weights=fpm_weights,
+                    fpm_online=args.fpm_online, fpm_active=fpm_active,
                 ),
                 indent=2,
             )

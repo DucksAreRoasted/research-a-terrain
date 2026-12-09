@@ -91,6 +91,9 @@ class Collector:
         if depth is not None and course is None:
             raise ValueError("Depth collection requires course geometry")
         self.depth = depth
+        self.fpm_online = getattr(depth, "fpm_online", False)
+        if self.fpm_online and env.foot_forces is None:
+            raise ValueError("Online FPM requires full foot contact forces")
         self.heading_target = env.qpos.new_zeros(n)
         self.lag = torch.arange(HISTORY - 1, -1, -1, device=env.device)
         self.active = torch.zeros(n, 2, device=env.device, dtype=torch.bool)
@@ -148,6 +151,8 @@ class Collector:
                 self.active = torch.where(self.active, load > 10, load >= 35)
             if e.foot_forces is not None:
                 extras["foot_force"] = e.foot_forces.mean(1)
+                if self.fpm_online:
+                    extras["fpm_contact"] = e.foot_forces[:, -1].norm(dim=-1) > 1.0
                 if not torch.isfinite(extras["foot_force"]).all():
                     raise FloatingPointError("Invalid foot forces")
             if self.flat_reward is not None:

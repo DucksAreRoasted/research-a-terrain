@@ -7,7 +7,7 @@ import mujoco
 import numpy as np
 import torch
 
-from research_a.models.rollout import heading, mv
+from research_a.models.rollout import heading, mv, unpack
 from research_a.online.env import FlatG1
 from research_a.online.low_step import StepGeometry
 from research_a.online.staircase import steering
@@ -233,6 +233,11 @@ class TerrainG1(FlatG1):
         self.tile = torch.arange(n, device=self.device) % len(atlas.tiles)
         self.origins = self.qpos.new_tensor(atlas.origins)[self.tile]
         self.rng = torch.Generator(device=self.device).manual_seed(seed)
+        self.feedback_reward = None
+        if config.get("tgi_feedback"):
+            from research_a.online.course_reward import TerrainReward
+            geometry = CourseGeometry(self.model, self.device, self.surface)
+            self.feedback_reward = TerrainReward(geometry, self.joints, tgi=True)
         self.training = training
         self.reset()
 
@@ -259,8 +264,12 @@ class TerrainG1(FlatG1):
         next_state, target, fallen, timeout = super().step(actions)
         local = next_state[:, :2] - self.origins[:, :2]
         self.exited = (local[:, 0] < 0) | ((local[:, 1] - 4.0).abs() > HALF_WIDTH)
-        height, valid = self.surface.query(next_state[:, :2])
-        fallen |= valid & (next_state[:, 2] - height < 0.43)
+        if self.feedback_reward is None:
+            height, valid = self.surface.query(next_state[:, :2])
+            fallen |= valid & (next_state[:, 2] - height < 0.43)
+        else:
+            fallen = self.feedback_reward.termination(unpack(next_state), soft=False)
+            timeout = self.steps >= self.max_steps
         self.passed = (local[:, 0] >= FINISH) & ~(fallen | self.exited)
         self.fallen = fallen & ~self.exited
         failed = fallen | self.exited

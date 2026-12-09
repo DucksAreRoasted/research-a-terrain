@@ -3,7 +3,7 @@
 import torch
 
 from research_a.online.footholds import FootholdPredictor, foothold_input
-from research_a.models.rollout import heading, unpack
+from research_a.models.rollout import expmap, heading, mv, unpack
 from research_a.online.course_depth import DEPTH_AGE, EXPOSURE_STEPS
 from research_a.perception.gpu_depth import GpuDepthSurfaces
 from research_a.perception.observations import PELVIS_GRID
@@ -26,7 +26,7 @@ def pelvis_query_grid(device, layout):
 
 class GpuCourseDepth:
     def __init__(
-        self, atlas, count, device, replay_capacity=200, actor_batch=0, horizon=32, query_layout="pelvis", fpm_weights=None, command=None
+        self, atlas, count, device, replay_capacity=200, actor_batch=0, horizon=32, query_layout="pelvis", fpm_weights=None, command=None, fpm_online=False
     ):
         self.device = torch.device(device)
         self.archive_size = replay_capacity + DEPTH_AGE + 1
@@ -51,13 +51,28 @@ class GpuCourseDepth:
         self.sequence = torch.full_like(self.rows, -1)
         self.lag = torch.arange(WINDOW, device=device)
         self.archive_lag = torch.arange(DEPTH_AGE + 1, device=device)
-        self.grid = pelvis_query_grid(device, "feet" if query_layout == "fpm" else query_layout)
+        self.tgi = query_layout == "tgi"
+        self.probes = 98 if self.tgi else 35
+        self.grid = pelvis_query_grid(device, "feet" if query_layout in ("fpm", "tgi") else query_layout)
         self.predictor = None
-        if query_layout == "fpm":
-            self.predictor = FootholdPredictor().to(device).eval().requires_grad_(False)
-            self.predictor.load_state_dict(fpm_weights)
+        self.fpm_online = fpm_online
+        if query_layout in ("fpm", "tgi"):
+            self.predictor = FootholdPredictor(online=fpm_online).to(device).eval().requires_grad_(False)
+            if fpm_weights is not None:
+                self.predictor.load_state_dict(fpm_weights)
             self.command = command
             self.nominal = self.grid.new_tensor([[0, .11], [0, -.11]])
+            self.fpm_active = torch.tensor(not fpm_online, device=self.device)
+        if self.tgi:
+            if not fpm_online:
+                raise ValueError("TGI scans require a root-frame online FPM")
+            self.nominal = self.grid.new_tensor([[0, .1], [0, -.1]])
+            axis = torch.arange(-3, 4, device=device)
+            self.patch = torch.stack(torch.meshgrid(axis, axis, indexing="ij"), -1).reshape(49, 2)
+            self.waist_axes = torch.eye(3, device=device)[[2, 0, 1]]
+            self.waist_offset = self.grid.new_tensor([-.0039635, 0, .044])
+            self.half_scan = self.grid.new_tensor([.8, .5])
+            self.scan_limit = self.grid.new_tensor([32, 20])
         self.physical_exposures = self.imagined_exposures = self.paired_starts = 0
         self.rebuilt_exposures = self.total = 0
         self.valid = torch.zeros((), device=device, dtype=torch.long)
@@ -66,6 +81,7 @@ class GpuCourseDepth:
     def features(self, state, refs):
         positions, rotations = state[:2]
         grid = self.grid
+        yaw = heading(rotations)[:, :2, :2]
         if self.predictor is not None:
             inputs = foothold_input(state, self.command(state))
             # Use identical GEMM shapes for collection and reconstructed imagination starts.
@@ -73,11 +89,30 @@ class GpuCourseDepth:
             for block in inputs.split(128):
                 padded = torch.nn.functional.pad(block, (0, 0, 0, 128 - len(block)))
                 blocks.append(self.predictor(padded)[:len(block)])
-            delta = torch.cat(blocks) - self.nominal
+            centers = torch.cat(blocks)
+            if self.tgi:
+                centers = torch.where(self.fpm_active, centers, self.nominal)
+                waist = expmap(state[2][:, 12:15, None] * self.waist_axes)
+                yaw_link = rotations @ waist[:, 0]
+                torso = positions + mv(yaw_link, self.waist_offset)
+                torso_r = yaw_link @ waist[:, 1] @ waist[:, 2]
+                foot = positions[:, None] + centers @ rotations[:, :, :2].mT
+                sensor_xy = ((foot - torso[:, None]) @ torso_r)[..., :2]
+                cells = ((sensor_xy + self.half_scan) / .05).round()[:, :, None] + self.patch
+                grid_xy = cells.clamp(min=0).minimum(self.scan_limit) * .05 - self.half_scan
+                xy = torso[:, None, :2] + grid_xy.flatten(1, 2) @ heading(torso_r)[:, :2, :2].mT
+                z, _ = self.surfaces.read(refs, xy)
+                heights = (torso[:, 2:3] - z - .5).nan_to_num(nan=1.).reshape(-1, 2, 49)
+                scan = torch.cat((centers, heights), -1).clamp(-1, 1)
+                return scan.flatten(1), z.isfinite().sum()
+            if self.fpm_online:
+                # Project root-frame (x, y, 0) into the horizontal query frame.
+                centers = (centers @ rotations[:, :2, :2].mT) @ yaw
+            delta = torch.where(self.fpm_active, centers - self.nominal, 0.0)
             right, left = delta[:, 1], delta[:, 0]
             offsets = torch.stack((right, right, torch.zeros_like(left), left, left), dim=1)
             grid = (grid.view(1, 7, 5, 2) + offsets[:, None]).reshape(-1, 35, 2)
-        xy = positions[:, None, :2] + grid @ heading(rotations)[:, :2, :2].mT
+        xy = positions[:, None, :2] + grid @ yaw.mT
         z, _ = self.surfaces.read(refs, xy)
         valid = z.isfinite()
         size = valid.sum(1, keepdim=True)
@@ -92,7 +127,7 @@ class GpuCourseDepth:
     def query(self, state, refs):
         features, valid = self.features(state, refs)
         self.valid += valid
-        self.total += features.numel() // 2
+        self.total += len(features) * self.probes
         return features
 
     @torch.no_grad()
@@ -196,7 +231,7 @@ class GpuImaginedDepth:
             self.sensor.imagined_exposures += len(exposed)
         refs = self.refs.masked_fill(self.stamps < (now - DEPTH_AGE)[:, None], -1)
         observation = self.sensor.query(state, refs.contiguous())
-        if self.offset == 0:
+        if self.offset == 0 and not self.sensor.fpm_online:
             torch.testing.assert_close(observation, self.recorded, rtol=0, atol=0)
             self.sensor.paired_starts += len(observation)
         self.offset += 1

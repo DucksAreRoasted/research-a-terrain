@@ -122,9 +122,10 @@ class StepActor(ColdActor):
     def __init__(self, config):
         super().__init__(config=config)
         self.fused = config.get("course_fused_actor", False)
+        self.tgi_feedback = config.get("tgi_feedback", False)
         if self.fused:
             first = self.net[0]
-            self.net[0] = nn.Linear(first.in_features + 70, first.out_features)
+            self.net[0] = nn.Linear(first.in_features + (102 if self.tgi_feedback else 70), first.out_features)
             if not config.get("course_legacy_skip", False):
                 self.terrain_residual = None
                 return

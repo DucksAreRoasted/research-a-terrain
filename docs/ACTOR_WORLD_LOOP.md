@@ -84,3 +84,11 @@ W 和 A 的决策分别写入 decision.json，记录输入哈希、各类可用�
 每轮检查新增可达地块数、各难度最远自然进度、有效优胜起点比例、新动作上的模型误差和闭环结果。若连续两轮没有新增覆盖且没有候选改善，暂停扩量，分别检查动作可达性、观测可辨性与损失冲突。最终冻结方案后以 5 个种子和新地块复验，按种子与地块共同重采样。只有通过率可靠提升才声称通行能力改善。
 
 优先实现顺序为分支回放与因果锚点、物理配对监督、W 增量训练和验收、联合更新、自动回退。独立 FPM、自由查询、Critic 与放宽残差幅度分别做后续消融，避免首次闭环同时改变多个条件。
+
+### TGI foothold feedback on the MuJoCo course
+
+Use `python -m scripts.online.train_terrain_wm CHECKPOINT OUTPUT --query-layout tgi --actor-horizon 32 --fixed-actor-horizon` with the desired environment and batch counts. This mode selects GPU PSTM, online FPM training, the privileged terrain Critic, and terrain-dependent termination together. A 70-channel checkpoint contributes its proprioceptive Actor weights and world model. The new 102 terrain columns start at zero and the new Critic starts fresh. Older heading-frame FPM weights are incompatible with the root-frame labels.
+
+Each foot contributes its predicted pelvis-frame XY followed by 49 torso-relative heights at 5 cm spacing. Missing PSTM samples take the upper clipped clearance value (+1). The physical collector and the imagined rollout use the same scan. During the first 1,500 iterations the scan uses nominal centers while the FPM learns from physical contacts. After that point the predicted centers drive perception. A shorter diagnostic run can set `--fpm-bootstrap` explicitly. The checkpoint carries the FPM weights, normalization statistics, Adam state and iteration counter.
+
+The Critic reads the simulated state, contacts, relative foot positions, velocity command and privileged terrain, including its own 8 by 5 height scan. The course uses fixed physical parameters. Both physical and imagined termination evaluate pelvis tilt, clearance to the surface below and highest surface within 30 cm, and feet near the bottom of a void. Since MuJoCo course gaps have open bottoms, the base of the course slabs (-0.60 m) defines the virtual pit-bottom height. The lane boundary remains a course termination condition.
