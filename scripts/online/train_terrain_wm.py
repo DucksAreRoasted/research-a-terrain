@@ -331,7 +331,7 @@ def evaluate(
     repeats=1,
     actor_observation="truth",
     pstm_backend="gpu",
-    query_layout="pelvis",
+    query_layout="pelvis", fpm_weights=None,
 ):
     outcomes = []
     for row in rows:
@@ -342,7 +342,7 @@ def evaluate(
         geo = CourseGeometry(e.model, e.device, e.surface)
         sensor_type = GpuCourseDepth if pstm_backend == "gpu" else CourseDepth
         sensor = (
-            (sensor_type(atlas, e.num_envs, e.device, replay_capacity=0, query_layout=query_layout)
+            (sensor_type(atlas, e.num_envs, e.device, replay_capacity=0, query_layout=query_layout, fpm_weights=fpm_weights, command=geo.command)
              if pstm_backend == "gpu" else sensor_type(atlas, e.num_envs, e.device, replay_capacity=0))
             if actor_observation == "pstm"
             else None
@@ -451,11 +451,12 @@ def main():
         "--actor-observation", choices=("truth", "pstm"), default="truth"
     )
     parser.add_argument("--pstm-backend", choices=("gpu", "reference"), default="gpu")
-    parser.add_argument("--query-layout", choices=("pelvis","feet"), default="pelvis")
+    parser.add_argument("--query-layout", choices=("pelvis","feet","fpm"), default="pelvis")
     parser.add_argument("--freeze-wm", action="store_true")
     parser.add_argument("--reset-terrain-heads", action="store_true")
+    parser.add_argument("--fpm-weights", type=str)
     args = parser.parse_args()
-    if args.query_layout == "feet" and (args.actor_observation != "pstm" or args.pstm_backend != "gpu"):
+    if args.query_layout in ("feet","fpm") and (args.actor_observation != "pstm" or args.pstm_backend != "gpu"):
         parser.error("Foot windows require GPU PSTM")
     if args.compile_wm and args.wm_backend not in (None, "compile"):
         parser.error("--compile-wm is an alias for --wm-backend compile")
@@ -487,6 +488,14 @@ def main():
     checkpoint = torch.load(
         args.checkpoint, map_location="cpu", weights_only=True, mmap=True
     )
+    fpm_weights = None
+    if args.query_layout == "fpm":
+        if args.fpm_weights:
+            fpm_weights = torch.load(args.fpm_weights, map_location="cpu", weights_only=True)
+        else:
+            fpm_weights = checkpoint.get("fpm")
+        if fpm_weights is None:
+            parser.error("Supply --fpm-weights or a checkpoint containing FPM weights")
     config = checkpoint["config"]
     course_source = "run" in checkpoint and "ema" in checkpoint
     iteration = (
@@ -552,7 +561,7 @@ def main():
                 args.envs,
                 env.device,
                 actor_batch=args.actor_batch,
-                horizon=args.actor_horizon, query_layout=args.query_layout,
+                horizon=args.actor_horizon, query_layout=args.query_layout, fpm_weights=fpm_weights, command=geo.command,
             )
         else:
             depth = CourseDepth(atlas, args.envs, env.device)
@@ -578,7 +587,7 @@ def main():
                     args.episode_steps,
                     args.seed + 3,
                     actor_observation=args.actor_observation,
-                    pstm_backend=args.pstm_backend, query_layout=args.query_layout,
+                    pstm_backend=args.pstm_backend, query_layout=args.query_layout, fpm_weights=fpm_weights,
                 ),
                 indent=2,
             )
@@ -672,6 +681,7 @@ def main():
                 torch.save(
                     dict(
                         round=iteration,
+                        fpm=fpm_weights,
                         config=config,
                         run=run,
                         model=model.state_dict(),
@@ -695,7 +705,7 @@ def main():
                     args.episode_steps,
                     args.seed + 3,
                     actor_observation=args.actor_observation,
-                    pstm_backend=args.pstm_backend, query_layout=args.query_layout,
+                    pstm_backend=args.pstm_backend, query_layout=args.query_layout, fpm_weights=fpm_weights,
                 ),
                 indent=2,
             )

@@ -2,6 +2,7 @@
 
 import torch
 
+from research_a.online.footholds import FootholdPredictor, foothold_input
 from research_a.models.rollout import heading, unpack
 from research_a.online.course_depth import DEPTH_AGE, EXPOSURE_STEPS
 from research_a.perception.gpu_depth import GpuDepthSurfaces
@@ -25,7 +26,7 @@ def pelvis_query_grid(device, layout):
 
 class GpuCourseDepth:
     def __init__(
-        self, atlas, count, device, replay_capacity=200, actor_batch=0, horizon=32, query_layout="pelvis"
+        self, atlas, count, device, replay_capacity=200, actor_batch=0, horizon=32, query_layout="pelvis", fpm_weights=None, command=None
     ):
         self.device = torch.device(device)
         self.archive_size = replay_capacity + DEPTH_AGE + 1
@@ -50,7 +51,13 @@ class GpuCourseDepth:
         self.sequence = torch.full_like(self.rows, -1)
         self.lag = torch.arange(WINDOW, device=device)
         self.archive_lag = torch.arange(DEPTH_AGE + 1, device=device)
-        self.grid = pelvis_query_grid(device, query_layout)
+        self.grid = pelvis_query_grid(device, "feet" if query_layout == "fpm" else query_layout)
+        self.predictor = None
+        if query_layout == "fpm":
+            self.predictor = FootholdPredictor().to(device).eval().requires_grad_(False)
+            self.predictor.load_state_dict(fpm_weights)
+            self.command = command
+            self.nominal = self.grid.new_tensor([[0, .11], [0, -.11]])
         self.physical_exposures = self.imagined_exposures = self.paired_starts = 0
         self.rebuilt_exposures = self.total = 0
         self.valid = torch.zeros((), device=device, dtype=torch.long)
@@ -58,7 +65,19 @@ class GpuCourseDepth:
     @torch.no_grad()
     def features(self, state, refs):
         positions, rotations = state[:2]
-        xy = positions[:, None, :2] + self.grid @ heading(rotations)[:, :2, :2].mT
+        grid = self.grid
+        if self.predictor is not None:
+            inputs = foothold_input(state, self.command(state))
+            # Use identical GEMM shapes for collection and reconstructed imagination starts.
+            blocks = []
+            for block in inputs.split(128):
+                padded = torch.nn.functional.pad(block, (0, 0, 0, 128 - len(block)))
+                blocks.append(self.predictor(padded)[:len(block)])
+            delta = torch.cat(blocks) - self.nominal
+            right, left = delta[:, 1], delta[:, 0]
+            offsets = torch.stack((right, right, torch.zeros_like(left), left, left), dim=1)
+            grid = (grid.view(1, 7, 5, 2) + offsets[:, None]).reshape(-1, 35, 2)
+        xy = positions[:, None, :2] + grid @ heading(rotations)[:, :2, :2].mT
         z, _ = self.surfaces.read(refs, xy)
         valid = z.isfinite()
         size = valid.sum(1, keepdim=True)
