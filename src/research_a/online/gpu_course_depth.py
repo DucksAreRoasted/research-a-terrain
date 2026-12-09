@@ -26,14 +26,16 @@ def pelvis_query_grid(device, layout):
 
 class GpuCourseDepth:
     def __init__(
-        self, atlas, count, device, replay_capacity=200, actor_batch=0, horizon=32, query_layout="pelvis", fpm_weights=None, command=None, fpm_online=False
+        self, atlas, count, device, replay_capacity=200, actor_batch=0, horizon=32, query_layout="pelvis", fpm_weights=None, command=None, fpm_online=False, truth_map=None, mark_unknown=False
     ):
+        self.truth_map = truth_map
+        self.mark_unknown = mark_unknown
         self.device = torch.device(device)
         self.archive_size = replay_capacity + DEPTH_AGE + 1
         self.capacity = CACHE_FRAMES if replay_capacity else WINDOW
         self.live_slots = self.capacity * count
         self.branch_shape = (actor_batch, WINDOW + horizon // EXPOSURE_STEPS + 1)
-        self.surfaces = GpuDepthSurfaces(
+        self.surfaces = None if truth_map is not None else GpuDepthSurfaces(
             atlas, self.live_slots + self.branch_shape[0] * self.branch_shape[1], device
         )
         self.ticks = torch.full(
@@ -74,16 +76,18 @@ class GpuCourseDepth:
             self.half_scan = self.grid.new_tensor([.8, .5])
             self.scan_limit = self.grid.new_tensor([32, 20])
         self.physical_exposures = self.imagined_exposures = self.paired_starts = 0
-        self.rebuilt_exposures = self.total = 0
+        self.rebuilt_exposures = self.total = self.physical_total = 0
         self.valid = torch.zeros((), device=device, dtype=torch.long)
 
+        self.physical_valid = torch.zeros_like(self.valid)
+
     @torch.no_grad()
-    def features(self, state, refs):
+    def features(self, state, refs, command=None):
         positions, rotations = state[:2]
         grid = self.grid
         yaw = heading(rotations)[:, :2, :2]
         if self.predictor is not None:
-            inputs = foothold_input(state, self.command(state))
+            inputs = foothold_input(state, self.command(state) if command is None else command)
             # Use identical GEMM shapes for collection and reconstructed imagination starts.
             blocks = []
             for block in inputs.split(128):
@@ -101,9 +105,14 @@ class GpuCourseDepth:
                 cells = ((sensor_xy + self.half_scan) / .05).round()[:, :, None] + self.patch
                 grid_xy = cells.clamp(min=0).minimum(self.scan_limit) * .05 - self.half_scan
                 xy = torso[:, None, :2] + grid_xy.flatten(1, 2) @ heading(torso_r)[:, :2, :2].mT
-                z, _ = self.surfaces.read(refs, xy)
+                if self.truth_map is not None:
+                    z = self.truth_map.sample(xy)[1]
+                else:
+                    z, _ = self.surfaces.read(refs, xy)
                 heights = (torso[:, 2:3] - z - .5).nan_to_num(nan=1.).reshape(-1, 2, 49)
                 scan = torch.cat((centers, heights), -1).clamp(-1, 1)
+                if self.mark_unknown:
+                    scan = torch.cat((scan[..., :2], scan[..., 2:].masked_fill(~z.isfinite().reshape(-1, 2, 49), 2.)), -1)
                 return scan.flatten(1), z.isfinite().sum()
             if self.fpm_online:
                 # Project root-frame (x, y, 0) into the horizontal query frame.
@@ -124,8 +133,11 @@ class GpuCourseDepth:
         return features, size.sum()
 
     @torch.no_grad()
-    def query(self, state, refs):
-        features, valid = self.features(state, refs)
+    def query(self, state, refs, command=None, *, physical=False):
+        features, valid = self.features(state, refs) if command is None else self.features(state, refs, command)
+        if physical:
+            self.physical_valid += valid
+            self.physical_total += len(features) * self.probes
         self.valid += valid
         self.total += len(features) * self.probes
         return features
@@ -133,6 +145,8 @@ class GpuCourseDepth:
     @torch.no_grad()
     def observe(self, raw, steps, episodes, tick):
         state = unpack(raw)
+        if self.truth_map is not None:
+            return self.query(state, None, physical=True)
         position, rotation = state[:2]
         exposed = (steps % EXPOSURE_STEPS == 0).nonzero().flatten()
         self.sequence[exposed] += 1
@@ -152,11 +166,14 @@ class GpuCourseDepth:
         refs = (self.rows[:, None] * self.capacity + recent % self.capacity).int()
         valid = (recent >= 0) & (self.slot_episodes[refs] == episodes[:, None])
         valid &= self.slot_ticks[refs] >= tick - DEPTH_AGE
-        return self.query(state, refs.masked_fill(~valid, -1).contiguous())
+        return self.query(state, refs.masked_fill(~valid, -1).contiguous(), physical=True)
 
     @torch.no_grad()
     def branch(self, replay, batch):
         starts = batch["start"]
+        if self.truth_map is not None:
+            empty = starts[:, None][:, :0]
+            return GpuImaginedDepth(self, empty, empty, starts, starts, None, empty)
         rows = batch["env"]
         slots = starts % replay.capacity
         episodes = replay.data["episode"][slots, rows]
@@ -198,6 +215,8 @@ class GpuCourseDepth:
             depth_exposures_imagined=self.imagined_exposures,
             depth_exposures_rebuilt=self.rebuilt_exposures,
             depth_replayed_start_matches=self.paired_starts,
+            depth_physical_valid_fraction=int(self.physical_valid) / max(1, self.physical_total),
+            depth_imagined_valid_fraction=int(self.valid - self.physical_valid) / max(1, self.total - self.physical_total),
             depth_valid_fraction=int(self.valid) / max(1, self.total),
         )
 
@@ -214,7 +233,9 @@ class GpuImaginedDepth:
         self.offset = 0
 
     @torch.no_grad()
-    def __call__(self, state):
+    def __call__(self, state, command=None):
+        if self.sensor.truth_map is not None:
+            return self.sensor.query(state, None, command)
         now = self.start + self.offset
         if self.offset:
             exposed = (
@@ -230,7 +251,7 @@ class GpuImaginedDepth:
             )
             self.sensor.imagined_exposures += len(exposed)
         refs = self.refs.masked_fill(self.stamps < (now - DEPTH_AGE)[:, None], -1)
-        observation = self.sensor.query(state, refs.contiguous())
+        observation = self.sensor.query(state, refs.contiguous()) if command is None else self.sensor.query(state, refs.contiguous(), command)
         if self.offset == 0 and not self.sensor.fpm_online:
             torch.testing.assert_close(observation, self.recorded, rtol=0, atol=0)
             self.sensor.paired_starts += len(observation)
@@ -250,7 +271,11 @@ class FixedImaginedDepth:
         self.exposures = starts.new_zeros(())
 
     @torch.no_grad()
-    def __call__(self, state):
+    def __call__(self, state, command=None):
+        if self.sensor.truth_map is not None:
+            scan, valid = self.sensor.features(state, None, command)
+            self.valid = self.valid + valid
+            return scan
         now = self.start + self.offset
         if self.offset:
             active = (self.steps + self.offset) % EXPOSURE_STEPS == 0
@@ -268,7 +293,7 @@ class FixedImaginedDepth:
             )
             self.exposures = self.exposures + active.sum()
         refs = self.refs.masked_fill(self.stamps < (now - DEPTH_AGE)[:, None], -1)
-        features, valid = self.sensor.features(state, refs)
+        features, valid = self.sensor.features(state, refs) if command is None else self.sensor.features(state, refs, command)
         self.valid = self.valid + valid
         self.offset += 1
         return features

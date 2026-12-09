@@ -8,6 +8,7 @@ from torch import nn
 
 from research_a.models.rollout import advance, heading
 from research_a.online.collector import ColdActor
+from research_a.online.normalization import RunningNorm
 from research_a.online.dynamics import ContactDynamics, FlatGeometry
 from research_a.perception.observations import PELVIS_GRID, SOLE_GRID
 
@@ -123,9 +124,13 @@ class StepActor(ColdActor):
         super().__init__(config=config)
         self.fused = config.get("course_fused_actor", False)
         self.tgi_feedback = config.get("tgi_feedback", False)
+        self.single_frame = config.get("tgi_recipe", False)
+        self.lr_coef = config.get("lr_coef", .1) if self.single_frame else 0.
+        if self.single_frame:
+            self.extra_norm = RunningNorm(102)
         if self.fused:
             first = self.net[0]
-            self.net[0] = nn.Linear(first.in_features + (102 if self.tgi_feedback else 70), first.out_features)
+            self.net[0] = nn.Linear((99 if self.single_frame else first.in_features) + (102 if self.tgi_feedback else 70), first.out_features)
             if not config.get("course_legacy_skip", False):
                 self.terrain_residual = None
                 return
@@ -135,7 +140,11 @@ class StepActor(ColdActor):
 
     def mean(self, history, mask, command, terrain):
         if self.fused:
-            x = self.norm(history, mask, command)
+            if self.single_frame:
+                x = torch.cat((self.norm.frames(history[:, -1] * self.norm.scale), self.norm.commands(command)), 1)
+                terrain = self.extra_norm(terrain)
+            else:
+                x = self.norm(history, mask, command)
             mean = self.net(torch.cat((x, terrain), 1))
             return (
                 mean

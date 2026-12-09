@@ -9,6 +9,7 @@ import torch
 
 from research_a.models.rollout import heading, mv, unpack
 from research_a.online.env import FlatG1
+from research_a.online.curriculum import CourseCurriculum
 from research_a.online.low_step import StepGeometry
 from research_a.online.staircase import steering
 from research_a.terrains.geometry import KINDS, append_patches
@@ -217,7 +218,7 @@ class CourseGeometry(StepGeometry):
 
 class TerrainG1(FlatG1):
     def __init__(self, n, config, atlas, *, max_steps, training=False, seed=108):
-        if n < len(atlas.tiles):
+        if n < len(atlas.tiles) and not (training and config.get("tgi_recipe")):
             raise ValueError("At least one environment is required per atlas tile")
         self.tile = None
         super().__init__(
@@ -238,6 +239,13 @@ class TerrainG1(FlatG1):
             from research_a.online.course_reward import TerrainReward
             geometry = CourseGeometry(self.model, self.device, self.surface)
             self.feedback_reward = TerrainReward(geometry, self.joints, tgi=True)
+        self.curriculum = CourseCurriculum(atlas, self.device) if training and config.get("tgi_recipe") else None
+        if self.curriculum is not None:
+            self.tile_origins = self.qpos.new_tensor(atlas.origins)
+            self.assignment = torch.full_like(self.tile, -1)
+            self.spawn_xy = torch.zeros_like(self.origins[:, :2])
+            self.travel_heading = self.qpos.new_zeros(n)
+            self.command_distance = self.qpos.new_zeros(n)
         self.training = training
         self.reset()
 
@@ -247,6 +255,35 @@ class TerrainG1(FlatG1):
         if self.tile is None:
             return
         rows = slice(None) if ids is None else ids
+        if self.curriculum is not None:
+            count = len(self.tile[rows])
+            assignment = torch.multinomial(self.curriculum.probabilities(), count, replacement=True, generator=self.rng)
+            self.assignment[rows] = assignment
+            self.tile[rows] = assignment // 16
+            self.origins[rows] = self.tile_origins[self.tile[rows]]
+            random = torch.rand(count, 3, device=self.device, generator=self.rng)
+            quadrant = assignment % 16 // 4
+            shift = torch.stack((quadrant // 2, quadrant % 2), 1) * .5 + random[:, :2]*.5 - .5
+            xy = self.origins[rows, :2] + 4. + shift
+            height, valid = self.surface.query(xy)
+            # Spawn over a nearby solid patch when the chosen cell contains a hole.
+            for offset in (.15, -.15, .30, -.30, .45, -.45):
+                other = xy.clone()
+                other[:, 0] += offset
+                z, ok = self.surface.query(other)
+                take = ~valid & ok
+                xy = torch.where(take[:, None], other, xy)
+                height = torch.where(take, z, height)
+                valid |= ok
+            yaw = ((assignment % 4 + random[:, 2]) * (math.pi/2)) - math.pi
+            self.travel_heading[rows] = yaw
+            self.qpos[rows, 3] = (yaw/2).cos()
+            self.qpos[rows, 6] = (yaw/2).sin()
+            self.qpos[rows, :2] = xy
+            self.qpos[rows, 2] += height
+            self.spawn_xy[rows] = xy
+            self.command_distance[rows] = 0.
+            return
         origin = self.origins[rows]
         start = origin + self.qpos.new_tensor([0.30, 4.0, 0.0])
         random = torch.rand((len(start), 3), device=self.device, generator=self.rng)
@@ -271,6 +308,15 @@ class TerrainG1(FlatG1):
             fallen = self.feedback_reward.termination(unpack(next_state), soft=False)
             timeout = self.steps >= self.max_steps
         self.passed = (local[:, 0] >= FINISH) & ~(fallen | self.exited)
+        if self.curriculum is not None:
+            self.exited = ((local[:, :2] < 0) | (local[:, :2] >= 8)).any(1)
+            self.command_distance += .45 * .02
+            distance = (next_state[:, :2] - self.spawn_xy).norm(dim=1)
+            commanded = (self.command_distance + (self.max_steps-self.steps).clamp_min(0)*.02*.45) * .8
+            walked = distance > commanded.clamp_max(4.)
+            ended = timeout | fallen | self.exited
+            self.curriculum.record(self.assignment[ended], walked[ended])
+            self.passed = walked & ended & ~fallen
         self.fallen = fallen & ~self.exited
         failed = fallen | self.exited
         return next_state, target, failed, (timeout | self.passed) & ~failed

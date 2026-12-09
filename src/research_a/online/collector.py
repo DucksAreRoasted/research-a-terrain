@@ -134,6 +134,8 @@ class Collector:
                 action = self.actor.transform(mean + self.actor.action_noise * eps)
             if self.actor.norm is not None and update_norm:
                 self.actor.norm.observe(frame, self.command)
+                if getattr(self.actor, "single_frame", False):
+                    self.actor.extra_norm.update(terrain)
             if self.actor.tgi_optim:
                 noise = torch.zeros_like(action)
                 raw = action.clamp(-10, 10)
@@ -147,8 +149,11 @@ class Collector:
             if not (torch.isfinite(successor).all() & torch.isfinite(e.loads).all()):
                 raise FloatingPointError("Invalid physics or foot load")
             before = self.active
-            for load in e.loads.unbind(1):
-                self.active = torch.where(self.active, load > 10, load >= 35)
+            if getattr(self.actor, "single_frame", False):
+                self.active = e.foot_forces[:, -1].norm(dim=-1) > 1.0
+            else:
+                for load in e.loads.unbind(1):
+                    self.active = torch.where(self.active, load > 10, load >= 35)
             if e.foot_forces is not None:
                 extras["foot_force"] = e.foot_forces.mean(1)
                 if self.fpm_online:

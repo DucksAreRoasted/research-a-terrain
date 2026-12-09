@@ -85,10 +85,12 @@ W 和 A 的决策分别写入 decision.json，记录输入哈希、各类可用�
 
 优先实现顺序为分支回放与因果锚点、物理配对监督、W 增量训练和验收、联合更新、自动回退。独立 FPM、自由查询、Critic 与放宽残差幅度分别做后续消融，避免首次闭环同时改变多个条件。
 
-### TGI foothold feedback on the MuJoCo course
+### MuJoCo 地形训练与 TGI G1 对照
 
-Use `python -m scripts.online.train_terrain_wm CHECKPOINT OUTPUT --query-layout tgi --actor-horizon 32 --fixed-actor-horizon` with the desired environment and batch counts. This mode selects GPU PSTM, online FPM training, the privileged terrain Critic, and terrain-dependent termination together. A 70-channel checkpoint contributes its proprioceptive Actor weights and world model. The new 102 terrain columns start at zero and the new Critic starts fresh. Older heading-frame FPM weights are incompatible with the root-frame labels.
+以官方 G1 第 5000 轮实验的配置和源码提交 `377204441d647cf694661a28f583e7c5f6cffd85` 为参照。运行 `python -m scripts.online.train_terrain_wm CHECKPOINT OUTPUT --query-layout tgi --scan-source truth` 使用真值地图对照，改为 `--scan-source pstm` 使用短时深度图。两种模式在物理采集、模型想象和评估中使用同一种查询源。分别在独立输出目录从相同 E6 5k 权重启动可以比较观测源。
 
-Each foot contributes its predicted pelvis-frame XY followed by 49 torso-relative heights at 5 cm spacing. Missing PSTM samples take the upper clipped clearance value (+1). The physical collector and the imagined rollout use the same scan. During the first 1,500 iterations the scan uses nominal centers while the FPM learns from physical contacts. After that point the predicted centers drive perception. A shorter diagnostic run can set `--fpm-bootstrap` explicitly. The checkpoint carries the FPM weights, normalization statistics, Adam state and iteration counter.
+Actor 输入为单帧本体观测和指令，以及单独归一化的 102 维地形观测。每只脚贡献预测中心 XY 和 7×7 个高度，间距 5 cm。PSTM 的未知样本编码为 +2，已观测到的相对高度被限制在 ±1。物理和想象查询分别记录有效率，按整个运行累计。在线 FPM 从物理触地监督学习，前 1500 轮用名义中心查询。E6 五帧权重折叠到一帧，仅在五帧观测相同、掩码全有效时保留首层本体分支的输出。
 
-The Critic reads the simulated state, contacts, relative foot positions, velocity command and privileged terrain, including its own 8 by 5 height scan. The course uses fixed physical parameters. Both physical and imagined termination evaluate pelvis tilt, clearance to the surface below and highest surface within 30 cm, and feet near the bottom of a void. Since MuJoCo course gaps have open bottoms, the base of the course slabs (-0.60 m) defines the virtual pit-bottom height. The lane boundary remains a course termination condition.
+Actor 在 32 步想象中使用可微回报、触地事件处的价值引导、系数 0.1 的似然比项和镜像损失，探索标准差为 0.2。Critic 以归一化的特权状态和地形为输入，隐层宽度为 512、256，每轮训练 5 遍、每遍 4 个小批次。物理接触标签取最后一个物理子步每脚合力模长是否超过 1 N，力回归标签取控制周期均值。训练用成功率抽取地块、出生区域和行进方向，评估保留固定赛道以便和历史成绩比较。
+
+默认参考规模为 4096 个环境、2048 个想象起点、8 次世界模型更新、300 轮世界模型预热。训练入口支持显式覆盖以做笔记本短跑。官方与本地仍有不同的世界模型状态损失、回放窗口采样、物理参数和指令分布。尤其是世界模型在本地拟合每步状态增量，在官方实现中拟合连续展开后的状态误差。短跑验证训练路径，长期通行能力须用独立地块考核。
