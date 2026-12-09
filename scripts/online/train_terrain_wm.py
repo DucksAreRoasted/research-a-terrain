@@ -454,7 +454,11 @@ def main():
     parser.add_argument("--query-layout", choices=("pelvis","feet","fpm"), default="pelvis")
     parser.add_argument("--freeze-wm", action="store_true")
     parser.add_argument("--reset-terrain-heads", action="store_true")
-    parser.add_argument("--fpm-weights", type=str)
+    parser.add_argument(
+        "--fpm-weights",
+        help="Frozen pre-action foothold predictor from pretrain_footholds or calibrate_footholds. "
+             "A terrain checkpoint can supply its embedded FPM.",
+    )
     args = parser.parse_args()
     if args.query_layout in ("feet","fpm") and (args.actor_observation != "pstm" or args.pstm_backend != "gpu"):
         parser.error("Foot windows require GPU PSTM")
