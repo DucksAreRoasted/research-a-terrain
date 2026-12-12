@@ -1,0 +1,58 @@
+"""Summarize complete evaluation batches and verify numbered checkpoint cadence."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+
+def checkpoint_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(8 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def summarize(path):
+    cfg = json.loads((path / "config.json").read_text())
+    metrics = [json.loads(line) for line in (path / "metrics.jsonl").read_text().splitlines()]
+    last = metrics[-1]["round"]
+    if [m["round"] for m in metrics] != list(range(1, last+1)):
+        raise ValueError("Incomplete training history")
+    evaluations = []
+    for f in sorted(path.glob("eval_*.json"), key=lambda f: int(f.stem.split("_")[1])):
+        data = json.loads(f.read_text())
+        rows = data["outcomes"]
+        by_kind = {}
+        for kind in sorted({r["kind"] for r in rows}):
+            group = [r for r in rows if r["kind"] == kind]
+            by_kind[kind] = dict(passed=sum(r["passed"] for r in group), total=len(group),
+                                 fell=sum(r["fell"] for r in group),
+                                 mean_x=sum(r["farthest_m"] for r in group)/len(group))
+        evaluations.append(dict(round=int(f.stem.split("_")[1]), by_kind=by_kind, **data["progress"]))
+    expected = [] if cfg.get("offline_eval") else sorted(
+        set(range(cfg["eval_every"], last+1, cfg["eval_every"])) | {last}
+    )
+    if [e["round"] for e in evaluations] != expected:
+        raise ValueError("Incomplete evaluations")
+    snapshots = {}
+    for i in sorted(set(range(cfg["save_every"], last+1, cfg["save_every"])) | {last} |
+                    {e["round"] for e in evaluations if e["new_best"]}):
+        snapshots[i] = checkpoint_sha256(path / f"models_{i}.pt")
+    best = max(evaluations, key=lambda e: e["score"])["round"] if evaluations else None
+    for alias, index in (("latest", last), ("best", best)):
+        if index is None:
+            continue
+        if checkpoint_sha256(path / f"{alias}.pt") != snapshots[index]:
+            raise ValueError(f"Incorrect {alias} alias")
+    return dict(config=cfg, last=last, best=best, transitions=metrics[-1]["transitions"],
+                actor_updates=metrics[-1]["actor_updates"], evaluations=evaluations, snapshots=snapshots)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    args.output.write_text(json.dumps(summarize(args.run), indent=2, allow_nan=False)+"\n")
