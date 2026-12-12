@@ -708,6 +708,8 @@ def parse_training_args(argv=None):
                         help="C training scale: formal (4096+) or laptop (default 64)")
     parser.add_argument("--vary-commands", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--physical-noise", type=float, default=.1)
+    parser.add_argument("--support-replay", action="store_true",
+                        help="Reserve up to 25%% of model and imagination starts for moving single support until gait unlock")
     parser.add_argument("--ar-probability", type=float, default=.1)
     parser.add_argument("--symmetry-weight", type=float, default=2.)
     parser.add_argument("--imag-weight", type=float, default=.1)
@@ -785,6 +787,8 @@ def parse_training_args(argv=None):
             if key not in ("checkpoint", "output", "rounds", "resume") and key in restart["run"]:
                 setattr(args, key, restart["run"][key])
     args.landing_backend = args.landing_backend or "scene"
+    if args.support_replay and not args.tgi_cold:
+        parser.error("Support replay requires TGI cold")
     if args.envs is None:
         args.envs = FORMAL_MIN_ENVS
     if args.tgi_cold:
@@ -1305,8 +1309,12 @@ def main():
                 torch.cuda.current_stream().synchronize()
                 collected = perf_counter()
             losses = []
+            sampler = collector.replay
+            if args.support_replay and not env.curriculum.unlocked:
+                from research_a.online.tgi_cold import SupportReplay
+                sampler = SupportReplay(collector.replay)
             for _ in range(0 if args.freeze_wm or (ppo and not continuous) else args.wm_updates):
-                batch = collector.replay.sample(args.batch, generator=rng)
+                batch = sampler.sample(args.batch, generator=rng)
                 if batch is None:
                     break
                 try:
@@ -1345,11 +1353,16 @@ def main():
                         strict=True,
                     )
                 )
+            if args.support_replay:
+                for is_policy, name, size in ((True, "actor", args.actor_batch), (False, "wm", args.batch)):
+                    available = 0 if sampler is collector.replay else len(sampler.pools[is_policy][0])
+                    row[name + "_support_pool"] = available
+                    row[name + "_support_draws"] = min(available, size // 4)
             if staged_camera:
                 # Snapshot only the causal exposure prefix. FPM queries happen
                 # after the update, using the current training predictor.
                 if (losses or args.freeze_wm) and iteration > args.wm_warmup:
-                    starts = collector.replay.sample(args.actor_batch, generator=start_rng, starts_only=True)
+                    starts = sampler.sample(args.actor_batch, generator=start_rng, starts_only=True)
                     assign_imagination_command(starts, command_rng)
                     prepared = (starts, depth.branch(collector.replay, starts, pending_steps=step_count))
                 pending.start(step_count, actor_updates, overlapping)
@@ -1382,7 +1395,7 @@ def main():
                 if prepared is not None:
                     starts, prepared = prepared
                 elif args.start_sampling == "uniform":
-                    starts = collector.replay.sample(
+                    starts = sampler.sample(
                         args.actor_batch, generator=start_rng, starts_only=True
                     )
                     if tgi:

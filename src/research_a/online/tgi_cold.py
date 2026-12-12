@@ -4,6 +4,48 @@ import torch
 
 from research_a.models.rollout import unpack
 from research_a.online.dynamics import deltas
+from research_a.online.replay import HORIZON
+
+
+class SupportReplay:
+    """Sample self-generated weight transfers before the flat gait gate.
+
+    Classify the start using only the preceding load and current velocity.
+    Eligibility for the dynamics target is checked separately. Policy starts
+    never depend on survival or contact later in the rollout.
+    """
+
+    @torch.no_grad()
+    def __init__(self, replay):
+        self.replay = replay
+        self.count = replay.count
+        loads = replay.data["foot_force"][..., 2]
+        single = ((loads >= 35) & (loads.flip(-1) <= 10)).any(-1)
+        slot, world = (single & (replay.generation[:, None] >= replay.oldest)
+                       & (replay.generation[:, None] + 1 < replay.count)).nonzero(as_tuple=True)
+        tick = replay.generation[slot] + 1
+        now = tick % replay.capacity
+        valid = ((replay.data["step"][now, world] > 0)
+                 & (replay.data["state"][now, world, 36] > .10))
+        self.pools = {}
+        for policy in (True, False):
+            keep = valid & replay._eligible(tick, world, 1 if policy else HORIZON)
+            self.pools[policy] = tick[keep], world[keep]
+
+    @torch.no_grad()
+    def sample(self, batch_size, *, generator, starts_only=False):
+        r = self.replay
+        if r.count != self.count:
+            raise RuntimeError("Replay already published new transitions")
+        ticks, worlds = self.pools[starts_only]
+        n = min(batch_size // 4, len(ticks))
+        pair = r.sample_indices(batch_size - n, generator=generator, starts_only=starts_only)
+        if pair is None:
+            return None
+        if n:
+            ids = torch.randperm(len(ticks), generator=generator, device=r.device)[:n]
+            pair = torch.cat((pair[0], ticks[ids])), torch.cat((pair[1], worlds[ids]))
+        return r.read(*pair, starts_only=starts_only)
 
 
 class ColdStarts:
