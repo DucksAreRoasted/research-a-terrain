@@ -44,7 +44,7 @@ def holdout_sensor(cp, env, geo, *, truth=False, nominal=False, force_fpm=False,
 
 
 @torch.no_grad()
-def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, force_fpm=False, flatten_heights=False, stage=None, truth=False, actor_key="ema", trajectory=None, specs=None, audit=None, stop_tick=None, action_override=None, record_transition=None):
+def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, force_fpm=False, flatten_heights=False, stage=None, truth=False, actor_key="ema", trajectory=None, specs=None, audit=None, stop_tick=None, action_override=None, record_transition=None, scan_transform=None):
     cfg = cp["config"]
     if specs is None:
         specs = blind_specs() if blind_set else stage_specs(
@@ -119,6 +119,10 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
         visible = heights != 2
         center = (heights * visible).sum(-1, keepdim=True) / visible.sum(-1, keepdim=True).clamp_min(1)
         heights.copy_(torch.where(visible, center, heights))
+        if scan_transform is not None:
+            if flatten_heights:
+                raise ValueError("Choose a single scan intervention")
+            scan = scan_transform(scan)
         factual = actor.mean(history, mask, cmd, scan)
         counter = actor.mean(history, mask, cmd, flat.flatten(1))
         local_x = raw[:, 0] - env.origins[:, 0]
