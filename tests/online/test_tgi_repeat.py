@@ -80,3 +80,42 @@ def test_foot_zones_require_support_and_exclude_wall_force():
     assert region(np.array([50, 50, 0, 0])) == "mixed"
     assert region(np.array([0, 0, 100, -10])) == "unresolved"
     assert region(np.array([0, 0, 34, 0])) == "unresolved"
+
+
+def test_measurement_noise_arm_is_separate_from_height_flattening():
+    from scripts.online.audit_tgi_repeat import compare_arms
+
+    manifest = {
+        "tiles": [{"tile": "x", "geometry": "hash"}],
+        "repeats": 1,
+        "actor_key": "ema",
+        "round": 5000,
+        "seed": 111,
+        "sha256": "cp",
+    }
+    row = {
+        "tile": "x",
+        "repeat": 0,
+        "kind": "stairs",
+        "seed": 111,
+        "farthest_m": 7.7,
+        "passed": 1,
+    }
+    obs = {
+        "actor_key": "ema",
+        "round": 5000,
+        "initial_sha256": "first",
+        "flatten_heights": False,
+        "rows": [row],
+    }
+    data = {
+        "observed": obs,
+        "flattened": {**obs, "flatten_heights": True},
+        "noisy": {**obs, "sensor_noise_seed": 99, "rows": [{**row, "passed": 0}]},
+    }
+    assert (
+        compare_arms(manifest, data)["observed_vs_noisy"]["all"]["observed_only"] == 1
+    )
+    data["noisy"]["sensor_noise_seed"] = None
+    with pytest.raises(ValueError):
+        compare_arms(manifest, data)

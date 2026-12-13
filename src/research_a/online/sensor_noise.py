@@ -29,7 +29,9 @@ def exposure_keys(env, tick, seed):
 
 
 def imu(frame, generator=None):
-    z = torch.randn((len(frame), 6), device=frame.device, dtype=frame.dtype, generator=generator)
+    z = torch.randn(
+        (len(frame), 6), device=frame.device, dtype=frame.dtype, generator=generator
+    )
     gravity = normalize(frame[:, :3] + GRAVITY_STD * z[:, :3], dim=-1)
     omega = frame[:, 6:9] + GYRO_STD * z[:, 3:]
     return torch.cat((gravity, frame[:, 3:6], omega, frame[:, 9:]), -1)

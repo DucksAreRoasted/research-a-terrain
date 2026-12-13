@@ -79,6 +79,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("folder", type=Path)
+    parser.add_argument(
+        "--noise-pair",
+        action="store_true",
+        help="Include noisy measurements with paired initial states",
+    )
     parser.add_argument("--block", type=int, default=0)
     parser.add_argument("--full", action="store_true", help="Add four diagnostic arms")
     parser.add_argument(
@@ -99,6 +104,8 @@ def main():
         )
     specs = layouts(args.block)
     arms = ARMS if args.full else ARMS[:2]
+    if args.noise_pair:
+        arms += ("noisy",)
     manifest = {
         "tiles": [
             {"tile": k, "config": asdict(c), "geometry": geometry_id(c)}
@@ -128,6 +135,7 @@ def main():
             def transform(scan, arm=name):
                 return remove_height_features(scan, arm, args.reference)
 
+        noise_seed = 92617 + args.block if name == "noisy" else None
         rows = evaluate(
             cp,
             [],
@@ -141,6 +149,7 @@ def main():
             flatten_heights=name == "flattened",
             nominal=nominal,
             scan_transform=transform,
+            sensor_noise_seed=noise_seed,
             trajectory=args.folder / (name + ".12617.npz"),
         )
         if initial is not None and initial != audit.fingerprint:
@@ -155,6 +164,7 @@ def main():
             "flatten_heights": name == "flattened",
             "nominal": nominal,
             "arm": name,
+            "sensor_noise_seed": noise_seed,
             "sha256": manifest["sha256"],
         }
         data[name] = result

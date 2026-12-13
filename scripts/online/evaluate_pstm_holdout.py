@@ -44,7 +44,7 @@ def holdout_sensor(cp, env, geo, *, truth=False, nominal=False, force_fpm=False,
 
 
 @torch.no_grad()
-def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, force_fpm=False, flatten_heights=False, stage=None, truth=False, actor_key="ema", trajectory=None, specs=None, audit=None, stop_tick=None, action_override=None, record_transition=None, scan_transform=None):
+def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, force_fpm=False, flatten_heights=False, stage=None, truth=False, actor_key="ema", trajectory=None, specs=None, audit=None, stop_tick=None, action_override=None, record_transition=None, scan_transform=None, sensor_noise_seed=None):
     cfg = cp["config"]
     if specs is None:
         specs = blind_specs() if blind_set else stage_specs(
@@ -57,6 +57,11 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
     actor = StepActor(cfg).cuda().eval()
     actor.load_state_dict(cp[actor_key])
     sensor = holdout_sensor(cp, env, geo, truth=truth, nominal=nominal, force_fpm=force_fpm)
+    if sensor_noise_seed is not None:
+        if truth:
+            raise ValueError("Noisy depth requires camera observations")
+        from research_a.online.sensor_noise import imu
+        sensor.enable_noise(n, sensor_noise_seed)
     if audit is not None:
         audit.start(cp, env, geo)
     history = env.qpos.new_zeros(n, 5, 96)
@@ -95,13 +100,10 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
         raw = env.state()
         state = unpack(raw)
         previous = env.joints.from_controls(env.ctrl)
-        history = torch.cat(
-            (
-                history[:, 1:],
-                proprioception(raw, env.joints.default, previous)[:, None],
-            ),
-            1,
-        )
+        measured = proprioception(raw, env.joints.default, previous)
+        if sensor_noise_seed is not None:
+            measured = imu(measured, sensor.imu_rng)
+        history = torch.cat((history[:, 1:], measured[:, None]), 1)
         mask = torch.cat((mask[:, 1:], torch.ones_like(mask[:, :1])), 1)
         if stop_x is not None:
             stop = live & updating & (raw[:, 0]-env.origins[:, 0] >= stop_x)

@@ -84,7 +84,14 @@ def paired(manifest, observed, flat, arms=("observed", "flattened")):
 
 def compare_arms(manifest, data):
     comparisons = [("observed", "flattened")]
-    if len(data) > 2:
+    if "noisy" in data:
+        if (
+            data["noisy"].get("sensor_noise_seed") is None
+            or data["observed"].get("sensor_noise_seed") is not None
+        ):
+            raise ValueError("Noise intervention mismatch")
+        comparisons.append(("observed", "noisy"))
+    if "filled" in data:
         comparisons.extend(
             [
                 ("flattened", "filled"),
