@@ -23,7 +23,7 @@ SOLE_HALF = (0.093, 0.04)
 
 
 class FlatGeometry(LegKinematics):
-    def __init__(self, model, device):
+    def __init__(self, model, device, *, dtype=torch.float32):
         sites = [model.site(name) for name in FEET_NAMES]
         chains = []
         for site in sites:
@@ -45,7 +45,7 @@ class FlatGeometry(LegKinematics):
             raise ValueError("Unexpected G1 joint layout")
 
         def tensor(a):
-            return torch.as_tensor(a, device=device, dtype=torch.float32)
+            return torch.as_tensor(a, device=device, dtype=dtype)
 
         self.pos = tensor(model.body_pos[bodies])
         self.axis = tensor(model.jnt_axis[joints])
@@ -58,6 +58,7 @@ class FlatGeometry(LegKinematics):
         )
         # Anchor at the named site in XY, at the bottom of the horizontal capsules in Z.
         offsets = np.stack([site.pos for site in sites])
+        self.site_offset = tensor(offsets.copy())
         for i, name in enumerate(FEET_NAMES):
             capsule = model.geom(name + "1_collision")
             offsets[i, 2] = capsule.pos[2] - capsule.size[0]
@@ -140,8 +141,8 @@ class ForceDynamics(DynamicsMLP):
 class ContactDynamics(DynamicsMLP):
     """Flat-ground specialization of TGI's generalized contact wrench model."""
 
-    def __init__(self, widths=(1024, 1024, 1024)):
-        super().__init__(widths)
+    def __init__(self, widths=(1024, 1024, 1024), *, inputs=264):
+        super().__init__(widths, inputs=inputs)
         # 70 free increments, 7 wrench parameters per sole, and a learned
         # response to 6 floating-base and 12 leg generalized forces.
         self.net[-1] = torch.nn.Linear(widths[-1], 70 + 14 + 70 * 18)
@@ -165,7 +166,7 @@ class ContactDynamics(DynamicsMLP):
             origins.append(foot)
             axes.append(mv(orient, geo.axis[:, j]))
             orient = orient @ rot[:, :, j]
-        foot = foot + mv(orient, geo.bottom)
+        foot = foot + mv(orient, getattr(geo, "contact_offset", geo.bottom))
         gap = geo.sole_gap(foot, orient)
         loaded = torch.sigmoid((0.04 - gap) / 0.01) * sole[..., 0].sigmoid()
         normal = loaded * F.softplus(sole[..., 1]) * 100
@@ -220,7 +221,7 @@ def dynamics_step(model, geo, state, target, previous, *, with_force=False):
     return advance(state, out[:, :70]), out, force
 
 
-def predict(model, geo, initial, targets, previous, *, forces=None):
+def predict(model, geo, initial, targets, previous, *, forces=None, trajectory=None):
     state = unpack(initial)
     outputs = []
     for target in targets.unbind(1):
@@ -230,11 +231,74 @@ def predict(model, geo, initial, targets, previous, *, forces=None):
         if forces is not None:
             forces.append(force)
         outputs.append(out)
+        if trajectory is not None:
+            trajectory.append(state)
         previous = target
     return torch.stack(outputs, 1), state
 
 
-def objective(model, geo, batch, *, diagnostics=None):
+def rotation_residual(rotation):
+    """Principal rotation vector, including small angles and near-half-turns."""
+    x, y, z = rotation.diagonal(dim1=-2, dim2=-1).unbind(-1)
+    trace = x + y + z
+    diagonal = torch.stack(
+        (1 + trace, 1 + 2 * x - trace, 1 + 2 * y - trace, 1 + 2 * z - trace), -1
+    )
+    wx = rotation[..., 2, 1] - rotation[..., 1, 2]
+    wy = rotation[..., 0, 2] - rotation[..., 2, 0]
+    wz = rotation[..., 1, 0] - rotation[..., 0, 1]
+    xy = rotation[..., 0, 1] + rotation[..., 1, 0]
+    xz = rotation[..., 0, 2] + rotation[..., 2, 0]
+    yz = rotation[..., 1, 2] + rotation[..., 2, 1]
+    # Each row is 4 q_i * q. Choose the largest diagonal to avoid 0/0.
+    a, b, c, d = diagonal.unbind(-1)
+    rows = torch.stack(
+        [
+            torch.stack(row, -1)
+            for row in (
+                (a, wx, wy, wz),
+                (wx, b, xy, xz),
+                (wy, xy, c, yz),
+                (wz, xz, yz, d),
+            )
+        ],
+        -2,
+    )
+    index = diagonal.argmax(-1, keepdim=True)[..., None].expand_as(rows[..., :1, :])
+    q = F.normalize(rows.gather(-2, index).squeeze(-2), dim=-1)
+    q = torch.where(q[..., :1] < 0, -q, q)
+    length = q[..., 1:].norm(dim=-1, keepdim=True)
+    factor = torch.where(
+        length < 1e-6,
+        2 + length.square() / 3,
+        2 * torch.atan2(length, q[..., :1]) / length.clamp_min(1e-12),
+    )
+    return q[..., 1:] * factor
+
+
+def successor_residual(trajectory, labels):
+    """Predicted minus measured successor in the measured heading/body frames."""
+    p, r, q, v, w, dq = unpack(labels.flatten(0, 1))
+    ph, rh, qh, vh, wh, dqh = (
+        torch.stack(parts, 1).flatten(0, 1) for parts in zip(*trajectory, strict=True)
+    )
+    # Raw MuJoCo angular velocities use their respective body's axes.
+    rotation = r.mT @ rh
+    error = torch.cat(
+        (
+            mv(heading(r).mT, ph - p),
+            rotation_residual(rotation),
+            mv(r.mT, vh - v),
+            mv(rotation, wh) - w,
+            qh - q,
+            dqh - dq,
+        ),
+        -1,
+    )
+    return error.reshape(*labels.shape[:2], 70)
+
+
+def objective(model, geo, batch, *, diagnostics=None, error_target="delta"):
     states = batch["state"]
     if states.shape[1:] != (HORIZON + 1, 71) or batch["target"].shape != (
         len(states),
@@ -243,6 +307,9 @@ def objective(model, geo, batch, *, diagnostics=None):
     ):
         raise ValueError("Expected nine states and eight controls")
     forces = [] if isinstance(model, (ForceDynamics, ContactDynamics)) else None
+    if error_target not in ("delta", "delta_floor", "successor"):
+        raise ValueError(f"Unknown dynamics objective {error_target}")
+    trajectory = [] if error_target == "successor" else None
     out, end = predict(
         model,
         geo,
@@ -250,8 +317,25 @@ def objective(model, geo, batch, *, diagnostics=None):
         batch["target"],
         batch["previous"][:, 0],
         forces=forces,
+        trajectory=trajectory,
     )
-    mse = ((out[:, :, :70] - deltas(states)) / model.y_scale).square().mean()
+    error = (
+        out[:, :, :70] - deltas(states)
+        if trajectory is None
+        else successor_residual(trajectory, states[:, 1:])
+    )
+    scale = model.y_scale
+    if error_target != "delta":
+        floor = scale.new_tensor(
+            [0.003] * 3
+            + [0.005] * 3
+            + [0.02] * 3
+            + [0.05] * 3
+            + [0.003] * 29
+            + [0.05] * 29
+        )
+        scale = torch.maximum(scale, floor)
+    mse = (error / scale).square().mean()
     bce = F.binary_cross_entropy_with_logits(
         out[:, :, 70:], batch["next_contact"].float()
     )
@@ -289,10 +373,20 @@ def objective(model, geo, batch, *, diagnostics=None):
 
 def new_model(device, config=None):
     config = config or {}
+    from research_a.online.wm_terrain import WIDTH, versions
+
+    encoding, contact = versions(config)
     if config.get("contact_impulse"):
-        cls = ContactDynamics
-    else:
-        cls = ForceDynamics if config.get("force_head") else DynamicsMLP
+        model = ContactDynamics(inputs=128 + WIDTH[encoding])
+        if config.get("tgi_cold"):
+            from research_a.online.normalization import RunningNorm
+
+            model.input_stats = RunningNorm(model.x_mean.numel())
+            model.delta_stats = RunningNorm(70)
+        return model.to(device)
+    if (encoding, contact) != ("legacy", "legacy"):
+        raise ValueError("G1 terrain requires contact dynamics")
+    cls = ForceDynamics if config.get("force_head") else DynamicsMLP
     return cls((1024, 1024, 1024)).to(device)
 
 
@@ -320,8 +414,8 @@ def optimizers(module, lr=2e-4):
     )
 
 
-def training_losses(model, geo, batch):
-    loss, mse, bce, _, _ = objective(model, geo, batch)
+def training_losses(model, geo, batch, *, error_target="delta"):
+    loss, mse, bce, _, _ = objective(model, geo, batch, error_target=error_target)
     return loss, mse.detach(), bce.detach()
 
 

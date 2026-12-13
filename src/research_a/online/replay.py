@@ -59,12 +59,20 @@ class OnlineReplay:
         if state.shape != (self.num_envs, 71) or next_state.shape != state.shape:
             raise ValueError("Expected G1 states")
         valid = (episode >= 0) & (step >= 0) & ~(fallen & timeout)
+        impulse = row.get("impulse_velocity")
+        if impulse is not None and (impulse.shape != (self.num_envs, 6) or impulse.dtype != state.dtype):
+            raise ValueError("Expected six root velocity offsets per world")
         if self.count:
             prev = (self.count - 1) % self.capacity
             ended = self.data["fallen"][prev] | self.data["timeout"][prev]
             valid &= episode == self.data["episode"][prev] + ended.long()
             valid &= step == torch.where(ended, 0, self.data["step"][prev] + 1)
-            valid &= ended | (state == self.data["next_state"][prev]).all(-1)
+            expected = self.data["next_state"][prev]
+            if impulse is not None:
+                expected = expected.clone()
+                expected[:, 36:42] += impulse
+                valid &= ~ended | (impulse == 0).all(-1)
+            valid &= ended | (state == expected).all(-1)
         if not valid.all():
             raise ValueError("Discontinuous transition or ambiguous termination")
         if not self.data:
@@ -86,14 +94,26 @@ class OnlineReplay:
         first = start % self.capacity
         last = (start + horizon - 1) % self.capacity
         age = self.data["step"][first, env].clamp(max=HISTORY - 1)
-        return (
+        eligible = (
             (start - age >= self.oldest)
             & (start + horizon <= self.count)
             & (self.data["episode"][first, env] == self.data["episode"][last, env])
         )
+        # A start immediately after a push is useful. Never ask the model to
+        # predict a hidden velocity jump in the interior of a training window.
+        if horizon > 1 and "impulse_velocity" in self.data:
+            offset = torch.arange(1, horizon, device=self.device)
+            slots = (start[..., None] + offset) % self.capacity
+            eligible &= (self.data["impulse_velocity"][slots, env[..., None]] == 0).all((-1, -2))
+        return eligible
 
     @torch.no_grad()
     def sample(self, batch_size, *, generator=None, starts_only=False):
+        pair = self.sample_indices(batch_size, generator=generator, starts_only=starts_only)
+        return None if pair is None else self.read(*pair, starts_only=starts_only)
+
+    @torch.no_grad()
+    def sample_indices(self, batch_size, *, generator=None, starts_only=False):
         """Uniform with replacement. None means no complete eligible window."""
         if batch_size < 1:
             raise ValueError("Empty batch")
@@ -114,14 +134,14 @@ class OnlineReplay:
         keep = self._eligible(starts, envs, horizon).nonzero().flatten()
         if keep.numel() >= batch_size:
             pick = keep[:batch_size]
-            return self.read(starts[pick], envs[pick], starts_only=starts_only)
+            return starts[pick], envs[pick]
         t = torch.arange(n, device=self.device)[:, None] + self.oldest
         e = torch.arange(self.num_envs, device=self.device)
         candidates = self._eligible(t, e, horizon).nonzero()
         if not candidates.numel():
             return None
         offset, env = candidates[rand(len(candidates), batch_size)].unbind(1)
-        return self.read(offset + self.oldest, env, starts_only=starts_only)
+        return offset + self.oldest, env
 
     @torch.no_grad()
     def read(self, start, env, *, starts_only=False):

@@ -113,7 +113,8 @@ class CourseDepth:
         slots = starts % replay.capacity
         episodes = replay.data["episode"][slots, rows].tolist()
         steps = replay.data["step"][slots, rows].tolist()
-        recorded = replay.data["terrain_observation"][slots, rows]
+        snapshot = replay.data.get("terrain_observation")
+        recorded = None if snapshot is None else snapshot[slots, rows]
         ticks = starts.tolist()
         windows = [
             causal_frames(self.archive[row], episode, tick)
@@ -154,7 +155,7 @@ class ImaginedDepth:
                 )
                 self.sensor.imagined_exposures += 1
         observed = self.sensor.read(positions, rotations, self.histories, ticks)
-        if self.offset == 0:
+        if self.offset == 0 and self.recorded is not None:
             torch.testing.assert_close(observed, self.recorded, rtol=0, atol=0)
             self.sensor.paired_starts += len(observed)
         self.offset += 1

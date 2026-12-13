@@ -124,13 +124,38 @@ class StepActor(ColdActor):
         super().__init__(config=config)
         self.fused = config.get("course_fused_actor", False)
         self.tgi_feedback = config.get("tgi_feedback", False)
-        self.single_frame = config.get("tgi_recipe", False)
-        self.lr_coef = config.get("lr_coef", .1) if self.single_frame else 0.
-        if self.single_frame:
-            self.extra_norm = RunningNorm(102)
+        self.recipe = config.get("tgi_recipe", False)
+        self.single_frame = self.recipe and not config.get("keep_history", False)
+        self.lr_coef = config.get("lr_coef", .1) if self.recipe else 0.
+        self.scan_width = {"H": 102, "HV": 200, "HVA": 298}[config.get("representation", "H")]
+        if self.recipe:
+            self.extra_norm = RunningNorm(self.scan_width)
+        self.rising_edge = config.get("rising_edge", False)
+        self.directed_reward = config.get("directed_reward", config.get("terrain_adapter", False))
+        self.correction_limit = config.get("correction_limit", 1.)
+        self.adapt = None
+        if config.get("terrain_adapter"):
+            if not (self.fused and self.recipe and not self.single_frame and self.scan_width == 102):
+                raise ValueError("Terrain adapter requires five-frame TGI")
+            self.adapt = nn.Sequential(nn.Linear(590, 256), nn.ELU(), nn.Linear(256, 128),
+                                       nn.ELU(), nn.Linear(128, 29))
+            nn.init.zeros_(self.adapt[-1].weight)
+            nn.init.zeros_(self.adapt[-1].bias)
+        self.gated = config.get("unified_c", False)
+        if self.gated:
+            if not (self.fused and self.recipe and self.tgi_feedback and not self.single_frame
+                    and self.scan_width == 102 and self.adapt is None):
+                raise ValueError("C needs five-frame proprioception and two 7x7 PSTM windows")
+            # Retain ColdActor's entire five-frame path, including its initialization.
+            self.terrain_residual = None
+            self.terrain_encoder = nn.Sequential(nn.Linear(102, 128), nn.ELU(), nn.Linear(128, 512))
+            self.gate = nn.Linear(1024, 512)
+            nn.init.zeros_(self.gate.weight)
+            nn.init.constant_(self.gate.bias, -4.59511985)  # logit(0.01)
+            return
         if self.fused:
             first = self.net[0]
-            self.net[0] = nn.Linear((99 if self.single_frame else first.in_features) + (102 if self.tgi_feedback else 70), first.out_features)
+            self.net[0] = nn.Linear((99 if self.single_frame else first.in_features) + (self.scan_width if self.tgi_feedback else 70), first.out_features)
             if not config.get("course_legacy_skip", False):
                 self.terrain_residual = None
                 return
@@ -138,19 +163,49 @@ class StepActor(ColdActor):
         nn.init.zeros_(self.terrain_residual.weight)
         nn.init.zeros_(self.terrain_residual.bias)
 
+    def encode(self, history, mask, command, terrain):
+        if self.single_frame:
+            x = torch.cat((self.norm.frames(history[:, -1] * self.norm.scale),
+                           self.norm.commands(command)), 1)
+        else:
+            x = self.norm(history, mask, command)
+        if self.recipe and self.adapt is None:
+            terrain = self.extra_norm(terrain)
+        return torch.cat((x, terrain), 1)
+
+    def fusion(self, x):
+        proprio = self.net[0](x[:, :-self.scan_width])
+        terrain = self.terrain_encoder(x[:, -self.scan_width:])
+        gate = self.gate(torch.cat((proprio, terrain), dim=-1)).sigmoid()
+        return proprio, terrain, gate
+
+    def predict(self, x):
+        if self.gated:
+            proprio, terrain, gate = self.fusion(x)
+            out = proprio + gate * terrain
+            for layer in list(self.net.children())[1:]:
+                out = layer(out)
+            return out
+        if self.adapt is None:
+            return self.net(x)
+        # Keep the original gait exactly on level ground. Only visible height
+        # differences can activate the correction. Unknown cells stay distinct.
+        scan = x[:, -102:].reshape(-1, 2, 51)
+        h = scan[..., 2:]
+        valid = h != 2
+        center = (h*valid).sum((1, 2), keepdim=True) / valid.sum((1, 2), keepdim=True).clamp_min(1)
+        rel = torch.where(valid, h-center, 0.)
+        gate = (rel.abs().amax((1, 2))/.035).clamp(0, 1)[:, None]
+        shape = torch.where(valid, (rel/.05).clamp(-4, 4), 5.)
+        patch = torch.cat((scan[..., :2], shape), 2).flatten(1)
+        features = torch.cat((x[:, :-102].clamp(-5, 5), patch), 1)
+        base = self.net(torch.cat((x[:, :-102], torch.zeros_like(patch)), 1))
+        return base + gate * self.correction_limit * (self.adapt(features)/self.correction_limit).tanh()
+
     def mean(self, history, mask, command, terrain):
         if self.fused:
-            if self.single_frame:
-                x = torch.cat((self.norm.frames(history[:, -1] * self.norm.scale), self.norm.commands(command)), 1)
-                terrain = self.extra_norm(terrain)
-            else:
-                x = self.norm(history, mask, command)
-            mean = self.net(torch.cat((x, terrain), 1))
-            return (
-                mean
-                if self.terrain_residual is None
-                else mean + self.terrain_residual(terrain)
-            )
+            mean = self.predict(self.encode(history, mask, command, terrain))
+            return mean if self.terrain_residual is None else mean + self.terrain_residual(terrain)
         return super().mean(history, mask, command) + self.terrain_residual(terrain)
 
 

@@ -5,11 +5,11 @@ from torch import nn
 
 
 class DynamicsMLP(nn.Module):
-    def __init__(self, widths=(512, 256, 256)):
+    def __init__(self, widths=(512, 256, 256), *, inputs=264):
         super().__init__()
         for name, width in (
-            ("x_mean", 264),
-            ("x_scale", 264),
+            ("x_mean", inputs),
+            ("x_scale", inputs),
             ("y_mean", 70),
             ("y_scale", 70),
         ):
@@ -17,7 +17,6 @@ class DynamicsMLP(nn.Module):
                 name, torch.full((width,), float(name.endswith("scale")))
             )
         layers = []
-        inputs = 264
         for width in widths:
             layers.extend((nn.Linear(inputs, width), nn.LayerNorm(width), nn.SiLU()))
             inputs = width

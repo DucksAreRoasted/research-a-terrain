@@ -57,6 +57,13 @@ class Mirror:
     def action(self, x):
         return x.index_select(-1, self.indices) * self.sign
 
+    @staticmethod
+    def terrain(scan):
+        feet = scan.reshape(len(scan), 2, 51).flip(1)
+        centers = torch.stack((feet[..., 0], -feet[..., 1]), -1)
+        heights = feet[..., 2:].reshape(-1, 2, 7, 7).flip(-1).flatten(2)
+        return torch.cat((centers, heights), -1).flatten(1)
+
     def observations(self, h):
         angles = self.action(h[..., 9:].unflatten(-1, (3, 29))).flatten(-2)
         return torch.cat((h[..., :9] * self.body, angles), -1)

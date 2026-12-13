@@ -86,9 +86,12 @@ class OnlineFootholdTrainer:
         ]).reshape(len(rows), replay.num_envs, 2, 3)
         positions = states[..., :3]
         rotations = unpack(states.flatten(0, 1))[1].reshape(len(rows), replay.num_envs, 3, 3)
+        ended = data["fallen"][rows] | data["timeout"][rows]
+        if "impulse_velocity" in data:
+            ended[:-1] |= data["impulse_velocity"][rows[1:]].ne(0).any(-1)
         labels, valid = future_footholds(
             data["fpm_contact"][rows],
-            data["fallen"][rows] | data["timeout"][rows],
+            ended,
             positions,
             rotations,
             feet,

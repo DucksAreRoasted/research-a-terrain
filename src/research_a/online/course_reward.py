@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 from research_a.models.rollout import heading, mv
 from research_a.terrains.geometry import BOTTOM
-from research_a.online.terrain_course import BINS, BIN_SIZE, TILE_PITCH
+from research_a.online.course_grid import BINS, BIN_SIZE, TILE_PITCH
 from research_a.online.tgi_flat import FlatReward
 
 
@@ -17,6 +17,7 @@ class TerrainReward(FlatReward):
     def __init__(self, geo, joints, *, tgi=False):
         super().__init__(geo, joints, impact=True)
         self.tgi = tgi
+        self.rims = None
         self.void_height = BOTTOM if tgi else -2.0
         surface = geo.terrain
         self.columns = surface.columns
@@ -29,8 +30,9 @@ class TerrainReward(FlatReward):
             origin = xy.new_tensor(divmod(tile, self.columns)) * TILE_PITCH
             h, valid = surface.query(xy + origin)
             h = h.masked_fill(~valid, self.void_height)[None, None]
+            safe = valid & (h[0, 0] > BOTTOM + 1e-5)
             top = F.max_pool2d(h, 13, stride=1, padding=6)
-            solid = ((h > top - 0.25) & valid).float()
+            solid = ((h > top - 0.25) & safe).float()
             dx = torch.arange(-4, 5, device=device) * self.resolution
             kernel = (-0.5 * (dx / 0.05).square()).exp()
             kernel = kernel / kernel.sum()
@@ -39,7 +41,7 @@ class TerrainReward(FlatReward):
             edge = F.max_pool2d(h, 3, 1, 1) + F.max_pool2d(-h, 3, 1, 1) > 0.03
             fields = [h[0, 0], smooth[0, 0], edge[0, 0]]
             if tgi:
-                fields.append((~valid).float())
+                fields.append((~safe).float())
             maps.append(torch.stack(fields, -1))
         self.maps = torch.stack(maps)
 
@@ -52,7 +54,7 @@ class TerrainReward(FlatReward):
             self.base_grid = rect((-.3, .9, 7), (-.4, .4, 5))
             self.foot_grid = rect((-.1, .1, 5), (-.04, .04, 3))
 
-    def sample(self, xy, *, all_fields=False):
+    def _coordinates(self, xy):
         grid = (xy / TILE_PITCH).floor().long()
         ids = grid[..., 0] * self.columns + grid[..., 1]
         uv = (xy - grid * TILE_PITCH) / self.resolution
@@ -64,6 +66,16 @@ class TerrainReward(FlatReward):
         )
         ids = ids.clamp(0, len(self.maps) - 1)
         uv = uv.clamp(0, self.size - 1)
+        return ids, uv, valid
+
+    def nearest_height(self, xy):
+        """Actor scans only consume the nearest height, without interpolated reward fields."""
+        ids, uv, valid = self._coordinates(xy)
+        i, j = uv.round().long().unbind(-1)
+        return self.maps[ids, i, j, 0].masked_fill(~valid, self.void_height)
+
+    def sample(self, xy, *, all_fields=False):
+        ids, uv, valid = self._coordinates(xy)
         ij = uv.long().clamp(max=self.size - 2)
         i, j = ij.unbind(-1)
         u, v = (uv - ij).unsqueeze(-1).unbind(-2)
@@ -91,14 +103,37 @@ class TerrainReward(FlatReward):
         highest = nearby.gather(1, nearby.detach().argmax(1, keepdim=True)).squeeze(1)
         return p[:, 2] - nearby[:, 12], p[:, 2] - highest, feet[..., 2] - h[:, 25:], pit[:, 25:]
 
-    def termination(self, state, *, soft):
+    def termination(self, state, *, soft, reasons=None):
         height, margin, clearance, pit = self.margins(state)
         upright = state[1][:, 2, 2] - math.cos(.7)
         if soft:
             alive = (upright / .03).sigmoid() * ((height - .3) / .02).sigmoid()
             alive = alive * ((margin - .3) / .02).sigmoid()
-            return 1 - alive * (1 - pit * ((.05 - clearance) / .02).sigmoid()).prod(1)
-        return (upright < 0) | (height < .3) | (margin < .3) | ((pit > .5) & (clearance < .05)).any(1)
+            # The generic prod backward inspects zeros on the host during graph capture.
+            safe = 1 - pit * ((.05 - clearance) / .02).sigmoid()
+            return 1 - alive * (safe[:, 0] * safe[:, 1])
+        tilted = upright < 0
+        low = height < .3
+        near_high_ground = margin < .3
+        in_pit = ((pit > .5) & (clearance < .05)).any(1)
+        if reasons is not None:
+            reasons.update(tilt=tilted, low=low, nearby_height=near_high_ground, pit=in_pit)
+        return tilted | low | near_high_ground | in_pit
+
+    def rising_edge_reward(self, state, following, contact):
+        """Reward forward swing above a nearby riser, with no bonus at rest."""
+        foot = self.geo.feet(state)[0]
+        end = self.geo.feet(following)[0]
+        # All directed courses travel along world +x. Ignore pit floors.
+        offsets = foot.new_tensor([[0., 0.], [.08, 0.], [.16, 0.], [.24, 0.]])
+        heights = self.sample(foot[..., None, :2] + offsets)[0]
+        ground = heights[..., 0]
+        top = heights.amax(-1)
+        rise = ((top-ground-.015)/.05).clamp(0, 1) * (ground > BOTTOM+.01)
+        swing = 1-contact.float().clamp(0, 1)
+        forward = ((end[..., 0]-foot[..., 0])/.025).clamp(0, 1)
+        clearance = torch.tanh((end[..., 2]-top-.015)/.05)
+        return .08 * (rise * swing * forward * clearance).sum(-1)
 
     def critic_features(self, state, contact, command):
         p, r, q, v, w, dq = state
@@ -119,8 +154,30 @@ class TerrainReward(FlatReward):
                           ((feet - p[:, None]) @ yaw).flatten(1), command,
                           (p[:, 2:3] - scan - .75).clamp(-1, 1)), 1)
 
-    def score(self, state, cmd, contact, target, previous, forces):
-        foot, orient = self.geo.feet(state)
+    def enable_hiking(self, model, atlas, *, radius=.05, weight=4.):
+        import numpy as np
+        from research_a.online.hiking_edges import EdgeIndex, exposed_rims, foot_volume
+        if weight < 0 or not math.isfinite(weight):
+            raise ValueError("Expected a finite nonnegative edge weight")
+        lines = np.concatenate([exposed_rims(parts) + origin
+                                for (parts, _), origin in zip(atlas.tiles, atlas.origins, strict=True)])
+        self.rims = EdgeIndex(lines, self.default.device, radius=radius)
+        self.volume = self.default.new_tensor(foot_volume(model))
+        self.edge_weight = weight
+
+    def hiking_reward(self, motion):
+        from research_a.robots.g1 import CONTROL_DT
+        center, rotation, velocity, angular, _ = motion
+        offset = self.volume @ rotation.mT
+        points = center.unsqueeze(-2) + offset
+        point_velocity = velocity.unsqueeze(-2) + torch.linalg.cross(angular.unsqueeze(-2), offset)
+        depth = self.rims.depth(points)
+        speed = torch.linalg.vector_norm(point_velocity, dim=-1)
+        return -CONTROL_DT * self.edge_weight * (depth * (speed + 1e-3)).sum((-1, -2))
+
+    def score(self, state, cmd, contact, target, previous, forces, *, terms=None):
+        motion = self.foot_motion(state) if self.rims is not None else None
+        foot, orient = self.geo.feet(state) if motion is None else motion[:2]
         xy = foot[..., None, :2] + self.grid @ heading(orient)[..., :2, :2].mT
         height, nearest, support, edge = self.sample(xy)
         center = self.grid.shape[0] // 2
@@ -128,8 +185,13 @@ class TerrainReward(FlatReward):
         exact = (nearest - nearest[..., center : center + 1]).clamp(-1, 1)
         rel = rel + (exact - rel).detach()
         missing = ((rel.abs() - 0.03) / 0.01).sigmoid().mean(-1)
-        terrain = height, missing + 1 - support.mean(-1), edge.mean(-1)
-        reward = self(state, cmd, contact, target, previous, forces, terrain)
+        terrain = height, missing + 1 - support.mean(-1), edge.mean(-1) if motion is None else None
+        reward = self(state, cmd, contact, target, previous, forces, terrain, terms=terms, motion=motion)
+        if motion is not None:
+            penalty = self.hiking_reward(motion)
+            reward = reward + penalty
+            if terms is not None:
+                terms["hiking_edge"] = penalty
         return reward, missing
 
 

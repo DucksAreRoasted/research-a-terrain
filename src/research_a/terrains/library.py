@@ -53,6 +53,35 @@ def config_from_id(terrain_id):
     return patch_config(split, int(row), int(col))
 
 
+def stagger_boxes(boxes, start, end, rng):
+    """Keep each solid, blocking three centre crossings and nearby straight lines."""
+    if len(boxes) < 7:
+        raise ValueError("Staggered layout needs at least seven boxes")
+    # Minimum half-width is 0.19 m. Lateral projections overlap even with jitter,
+    # but the anchors are separated in x so the robot can still weave around them.
+    sides = rng.permutation([-.56, -.28, .28, .56])
+    offsets = [0., *sides[:2], 0., *sides[2:], 0.]
+    pitch = (end - start) / len(offsets)
+    placed = []
+    for i, index in enumerate(rng.permutation(len(boxes))):
+        top = boxes[index].top
+        hx, hy = np.ptp(top[:, :2], axis=0) / 2
+        for _ in range(2048):
+            if i < len(offsets):
+                x = start + pitch * (i + rng.uniform(.36, .64))
+                y = SPAWN[1] + offsets[i] + rng.uniform(-.035, .035)
+            else:
+                x = rng.uniform(start + hx, end - hx)
+                y = rng.uniform(hy, SIZE[1] - hy)
+            if all(abs(x-u) >= hx+w+.025 or abs(y-v) >= hy+h+.025
+                   for u, v, w, h in placed):
+                placed.append((x, y, hx, hy))
+                top[:, :2] += np.array([x, y]) - top[:, :2].mean(axis=0)
+                break
+        else:
+            raise ValueError("Could not place non-overlapping random boxes")
+
+
 def generate_patch(cfg):
     if tuple(cfg.size) != SIZE:
         raise ValueError("The library_v1 patch is 8 by 8 metres")
@@ -110,6 +139,8 @@ def generate_patch(cfg):
                 cy = y + rng.uniform(-0.1, 0.1)
                 hx, hy = pitch * rng.uniform(0.19, 0.35), rng.uniform(0.19, 0.34)
                 parts.append(slab(x - hx, x + hx, cy - hy, cy + hy, 0.03 + 0.15 * d * rng.uniform(0.35, 1)))
+        if cfg.profile == "random_boxes_v2":
+            stagger_boxes(parts[3:], start, end, rng)
     else:
         mid = rng.uniform(0.4, 0.6) * (end - start) + start
         for a, b in [(start, mid), (mid, end)]:

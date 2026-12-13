@@ -72,11 +72,27 @@ class FlatG1:
             mujoco=MujocoCfg(timestep=SIM_DT, iterations=20, ls_iterations=50),
         )
         self.sim = Simulation(num_envs, cfg, self.model, str(self.device))
+        if config.get("continuous_course"):
+            # Large multi-tile scenes lost all floor contacts with automatic SAP
+            # at 4096 worlds. Re-capture after selecting filtered pair tests.
+            from mujoco_warp import BroadphaseType
+            m = self.sim.wp_model
+            pairs = m.nxn_geom_pair_filtered.shape[0]
+            print(dict(worlds=num_envs, geoms=m.ngeom, pairs=pairs,
+                       original_broadphase=str(m.opt.broadphase), broadphase=config.get("course_collision","nxn")), flush=True)
+            if config.get("course_collision") == "indexed":
+                from research_a.online.course_collision import capture
+                m.opt.broadphase = BroadphaseType.NXN
+                capture(self.sim, self.model)
+            elif m.opt.broadphase != BroadphaseType.NXN:
+                m.opt.broadphase = BroadphaseType.NXN
+                self.sim.create_graph()
         data = self.sim.wp_data
         self.qpos = wp.to_torch(data.qpos)
         self.qvel = wp.to_torch(data.qvel)
         self.ctrl = wp.to_torch(data.ctrl)
         self.time = wp.to_torch(data.time)
+        self.contact_observer = None
         self.loads = None
         self.foot_forces = None
         if foot_sensors:
@@ -154,6 +170,8 @@ class FlatG1:
         with self._stream():
             for tick in range(CONTROL_DECIMATION):
                 self.sim.step()
+                if self.contact_observer is not None:
+                    self.contact_observer(tick)
                 if self.loads is not None:
                     self.loads[:, tick] = self.force_z.abs()
                     if self.foot_forces is not None:

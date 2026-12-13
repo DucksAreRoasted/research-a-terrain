@@ -24,13 +24,14 @@ class Patch:
 
     top: np.ndarray
     box: bool = False
+    bottom: float = BOTTOM
 
     def mesh(self):
         import trimesh
 
         n = len(self.top)
         base = self.top.copy()
-        base[:, 2] = BOTTOM
+        base[:, 2] = self.bottom
         faces = []
         for i in range(1, n - 1):
             faces.extend([(0, i, i + 1), (n, n + i + 1, n + i)])
@@ -63,7 +64,7 @@ def append_patches(root, parts, spawn, prefix):
         attrs = dict(name=name, rgba=numbers([shade * 0.82, shade, shade * 0.92, 1]))
         if part.box:
             lo, hi = top.min(axis=0), top.max(axis=0)
-            lo[2] = BOTTOM
+            lo[2] = part.bottom
             attrs.update(type="box", pos=numbers((lo + hi) / 2), size=numbers((hi - lo) / 2))
         else:
             mesh = part.mesh()

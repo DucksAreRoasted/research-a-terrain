@@ -91,6 +91,9 @@ class Collector:
         if depth is not None and course is None:
             raise ValueError("Depth collection requires course geometry")
         self.depth = depth
+        self.mirror = None
+        self.policy_inputs = None
+        self.landing_exploration = None
         self.fpm_online = getattr(depth, "fpm_online", False)
         if self.fpm_online and env.foot_forces is None:
             raise ValueError("Online FPM requires full foot contact forces")
@@ -99,12 +102,16 @@ class Collector:
         self.active = torch.zeros(n, 2, device=env.device, dtype=torch.bool)
 
     @torch.no_grad()
-    def collect(self, steps=5, policy_version=0, *, update_norm=True):
+    def collect(self, steps=5, policy_version=0, *, update_norm=True, filter_noise=None):
+        """Optionally filter the unit Gaussian action innovations before policy scaling."""
         if steps < 1:
             raise ValueError("Expected a positive number of transitions")
         e = self.env
         stats = e.steps.new_zeros(4)
         for _ in range(steps):
+            cold = getattr(e, "cold", None)
+            if cold is not None:
+                impulse = cold.push(e.steps, e.qvel, e.rng)
             state = e.state()
             if self.flat_reward is not None:
                 update_commands(
@@ -112,29 +119,75 @@ class Collector:
                 )
             extras = {}
             if self.course is not None:
+                if getattr(e, "tile", None) is not None:
+                    extras["tile"] = e.tile
                 course_state = unpack(state)
-                self.command.copy_(self.course.command(course_state))
+                if getattr(e, "unified_c", False):
+                    self.command.copy_(e.training_command(self.course, course_state))
+                    extras["family"] = torch.where(e.draw[1] > 0, e.draw[0] + 1, 0)
+                    extras["level"] = e.draw[1]
+                else:
+                    self.command.copy_(self.course.command(course_state))
+                    if cold is not None:
+                        self.command.copy_(cold.command(self.command))
+                        extras["impulse_velocity"] = impulse
+                        extras["explore"] = cold.explore
             previous = e.joints.from_controls(e.ctrl)
             frame = proprioception(state, e.joints.default, previous)
+            if getattr(self.depth, "noise_seed", None) is not None:
+                from research_a.online.sensor_noise import imu
+                frame = imu(frame, self.depth.imu_rng)
             self.history = self.history.roll(-1, 1)
             self.history[:, -1] = frame
             mask = e.steps[:, None] >= self.lag
             eps = torch.randn(e.ctrl.shape, device=e.device, generator=self.generator)
+            if filter_noise is not None:
+                eps = filter_noise(eps, e.steps)
+            offset = (
+                self.landing_exploration.offset(eps)
+                if self.landing_exploration is not None
+                else 0.0
+            )
             if self.course is None:
                 action = self.actor(self.history, mask, self.command, eps)
             else:
                 if self.depth is None:
                     terrain = self.course.actor_features(course_state)
                 else:
-                    terrain = self.depth.observe(
-                        state, e.steps, e.episode, self.replay.count
-                    )
-                    extras["terrain_observation"] = terrain
-                mean = self.actor.mean(self.history, mask, self.command, terrain)
-                action = self.actor.transform(mean + self.actor.action_noise * eps)
+                    if getattr(self.depth, "scan_thresholds", None) is not None:
+                        from research_a.online.start_sampling import describe
+                        info = {}
+                        terrain = self.depth.observe(state, e.steps, e.episode, self.replay.count, details=info)
+                        ticks = torch.full_like(e.steps, self.replay.count)
+                        scan_stats = describe(info, ticks, self.active, **self.depth.scan_thresholds)
+                        extras["scan_group"] = scan_stats["group"].byte()
+                        extras["scan_foot"] = scan_stats["foot"].byte()
+                        extras["fpm_version"] = torch.full_like(e.steps, self.depth.fpm_version)
+                    else:
+                        terrain = self.depth.observe(state, e.steps, e.episode, self.replay.count,
+                                                     **({"command": self.command} if cold is not None or getattr(e, "unified_c", False) else {}))
+                    if getattr(self.depth, "record_versions", False):
+                        extras["fpm_version"] = torch.full_like(e.steps, self.depth.fpm_version)
+                    if getattr(self.depth, "record_windows", False):
+                        extras["terrain_observation"] = terrain
+                if self.policy_inputs is None:
+                    mean = self.actor.mean(self.history, mask, self.command, terrain)
+                else:
+                    inputs = self.actor.encode(self.history, mask, self.command, terrain)
+                    mean = self.actor.predict(inputs)
+                    sample = (inputs, mean, torch.zeros_like(mean) + offset)
+                    if self.mirror is not None:
+                        mirrored = self.actor.encode(
+                            self.mirror.observations(self.history), mask,
+                            self.command * self.mirror.command, self.mirror.terrain(terrain)
+                        )
+                        sample += (mirrored,)
+                    self.policy_inputs.append(sample)
+                action = self.actor.transform(mean + offset + self.actor.action_noise * eps)
             if self.actor.norm is not None and update_norm:
-                self.actor.norm.observe(frame, self.command)
-                if getattr(self.actor, "single_frame", False):
+                if not getattr(self.actor, "freeze_proprio_norm", False):
+                    self.actor.norm.observe(frame, self.command)
+                if getattr(self.actor, "recipe", getattr(self.actor, "single_frame", False)):
                     self.actor.extra_norm.update(terrain)
             if self.actor.tgi_optim:
                 noise = torch.zeros_like(action)
@@ -146,10 +199,19 @@ class Collector:
                 raw = action + noise
             requested = e.joints.default + 0.25 * raw
             successor, target, fallen, timeout = e.step(raw)
+            if getattr(e, "unified_c", False):
+                extras["following_command"] = e.training_command(self.course, unpack(successor))
+            if self.landing_exploration is not None:
+                self.landing_exploration.observe(successor, fallen | timeout)
+                if getattr(e, "unified_c", False):
+                    tracker = self.landing_exploration
+                    extras["perturbed"] = tracker.selected
+                    extras["first_landing"] = tracker.first == e.steps
+                    extras["second_landing"] = tracker.second == e.steps
             if not (torch.isfinite(successor).all() & torch.isfinite(e.loads).all()):
                 raise FloatingPointError("Invalid physics or foot load")
             before = self.active
-            if getattr(self.actor, "single_frame", False):
+            if getattr(self.actor, "recipe", getattr(self.actor, "single_frame", False)):
                 self.active = e.foot_forces[:, -1].norm(dim=-1) > 1.0
             else:
                 for load in e.loads.unbind(1):
@@ -202,5 +264,6 @@ class Collector:
             if ids.numel():
                 e.reset(ids)
                 self.history[ids] = 0
-                self.active[ids] = False
+                recovery = getattr(e, "recovery_starts", None)
+                self.active[ids] = recovery.contacts[ids] if recovery is not None else False
         return stats

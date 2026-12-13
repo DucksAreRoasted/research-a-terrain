@@ -36,6 +36,26 @@ def unproject(ray: wp.vec3, distance: float, r: wp.mat33):
     return horizontal(r @ (MOUNT_WP + ray * distance), r)
 
 
+@wp.func
+def near_window(origin: wp.vec3, direction: wp.vec3, bounds: wp.vec4):
+    # A candidate triangle spans <=22 cm. Its supporting neighbour can
+    # extend another 22 cm. Leave room for the opposite pixel and the
+    # four-pixel free-space stencil (< 8 cm angular separation at 4 m).
+    lo = float(0.0)
+    hi = float(4.2)
+    for axis in range(2):
+        a = bounds[axis] - 0.60 - origin[axis]
+        b = bounds[axis+2] + 0.60 - origin[axis]
+        d = direction[axis]
+        if wp.abs(d) < 1.e-8:
+            if a > 0.0 or b < 0.0:
+                return False
+        else:
+            lo = wp.max(lo, wp.min(a/d, b/d))
+            hi = wp.min(hi, wp.max(a/d, b/d))
+    return lo <= hi
+
+
 @wp.kernel
 def render(
     mesh: wp.uint64,
@@ -44,6 +64,11 @@ def render(
     active: wp.array(dtype=wp.bool),
     frames: Frames,
     points: wp.array2d(dtype=wp.vec3),
+    roi: wp.array(dtype=wp.vec4),
+    keys: wp.array2d(dtype=wp.int32),
+    shifts: wp.array(dtype=wp.vec3),
+    tilts: wp.array(dtype=wp.mat33),
+    sigma: float,
 ):
     row, y, x = wp.tid()
     if not active[row]:
@@ -52,11 +77,25 @@ def render(
     r = frames.rotations[slot]
     origin = frames.positions[slot] + r @ MOUNT_WP
     ray = rays[y, x]
-    hit = wp.mesh_query_ray(mesh, origin, r @ ray, 4.0)
+    direction = r @ ray
+    if keys.shape[0] > 0:
+        robot = keys[row, 0]
+        origin = origin + r @ shifts[robot]
+        direction = r @ (tilts[robot] @ ray)
+    if roi.shape[0] > 0:
+        if not near_window(origin, direction, roi[row]):
+            frames.depth[slot, y, x] = float(wp.NAN)
+            points[row, y * W + x] = wp.vec3(0.0, 0.0, float(wp.NAN))
+            return
+    hit = wp.mesh_query_ray(mesh, origin, direction, 4.0)
     depth = float(wp.NAN)
     point = wp.vec3(0.0, 0.0, float(wp.NAN))
     if hit.result and hit.t > 0.05 and hit.t < 4.0:
         depth = hit.t
+        if keys.shape[0] > 0:
+            rng = wp.rand_init(keys[row, 1], y * W + x)
+            depth = wp.clamp(depth + sigma * wp.randn(rng), 0.05, 4.0)
+        # The reconstruction uses nominal calibration, not privileged true rays.
         p = unproject(ray, depth, r)
         if p[0] >= 0.0 and p[0] < 3.0 and wp.abs(p[1]) < 1.5:
             point = p
@@ -250,6 +289,7 @@ def query_frames(
     xy: wp.array2d(dtype=wp.vec2),
     height: wp.array2d(dtype=float),
     source: wp.array2d(dtype=wp.int32),
+    report_veto: int,
 ):
     row, col = wp.tid()
     point = xy[row, col]
@@ -263,6 +303,8 @@ def query_frames(
         if wp.isfinite(z):
             for prior in range(0, i, 3):
                 if free_space(frames, refs[row, prior], wp.vec3(point[0], point[1], z)):
+                    if report_veto != 0:
+                        source[row, col] = -2
                     return
             height[row, col] = z
             source[row, col] = i
@@ -300,6 +342,11 @@ class GpuDepthSurfaces:
         self.rays = wp.array(
             camera_rays().astype(np.float32), dtype=wp.vec3, ndim=2, device=str(device)
         )
+        self.full = wp.empty(0, dtype=wp.vec4, device=str(device))
+        self.empty_keys = wp.empty((0, 2), dtype=wp.int32, device=str(device))
+        self.shifts = wp.empty(0, dtype=wp.vec3, device=str(device))
+        self.tilts = wp.empty(0, dtype=wp.mat33, device=str(device))
+        self.sigma = 0.0
         self.frames = Frames()
         self.frames.depth = wp.empty(
             (slots, HEIGHT, WIDTH), dtype=wp.float32, device=str(device)
@@ -313,6 +360,11 @@ class GpuDepthSurfaces:
             (slots, 12 * 12, 4), dtype=wp.int32, device=str(device)
         )
 
+    def set_noise(self, shifts, tilts, sigma):
+        self.shifts = wp.from_torch(shifts, dtype=wp.vec3)
+        self.tilts = wp.from_torch(tilts, dtype=wp.mat33)
+        self.sigma = sigma
+
     def stream(self):
         return wp.ScopedStream(
             wp.stream_from_torch(torch.cuda.current_stream(self.device)),
@@ -320,15 +372,18 @@ class GpuDepthSurfaces:
         )
 
     @torch.no_grad()
-    def write(self, slots, positions, rotations):
+    def write(self, slots, positions, rotations, *, keys=None):
         # Chunk physical exposures to bound temporary storage.
+        offset = 0
         for refs, xyz, rot in zip(
             slots.split(512), positions.split(512), rotations.split(512), strict=True
         ):
-            self.write_masked(refs, xyz, rot, torch.ones_like(refs, dtype=torch.bool))
+            chunk = None if keys is None else keys[offset:offset+len(refs)]
+            self.write_masked(refs, xyz, rot, torch.ones_like(refs, dtype=torch.bool), keys=chunk)
+            offset += len(refs)
 
     @torch.no_grad()
-    def write_masked(self, slots, positions, rotations, active):
+    def write_masked(self, slots, positions, rotations, active, *, roi=None, keys=None):
         count = len(slots)
         if count == 0:
             return
@@ -350,7 +405,10 @@ class GpuDepthSurfaces:
             wp.launch(
                 render,
                 (count, HEIGHT, WIDTH),
-                [self.mesh.id, self.rays, refs, enabled, self.frames, xyz],
+                [self.mesh.id, self.rays, refs, enabled, self.frames, xyz,
+                 self.full if roi is None else wp.from_torch(roi, dtype=wp.vec4),
+                 self.empty_keys if keys is None else wp.from_torch(keys, dtype=wp.int32),
+                 self.shifts, self.tilts, self.sigma],
                 device=str(self.device),
             )
             wp.launch(
@@ -373,7 +431,7 @@ class GpuDepthSurfaces:
             )
 
     @torch.no_grad()
-    def read(self, refs, xy):
+    def read(self, refs, xy, *, report_veto=False):
         height = torch.empty(xy.shape[:2], device=self.device)
         source = torch.empty_like(height, dtype=torch.int32)
         with self.stream():
@@ -387,6 +445,7 @@ class GpuDepthSurfaces:
                     wp.from_torch(xy, dtype=wp.vec2),
                     wp.from_torch(height),
                     wp.from_torch(source),
+                    int(report_veto),
                 ],
                 device=str(self.device),
             )

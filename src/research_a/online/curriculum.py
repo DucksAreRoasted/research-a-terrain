@@ -49,3 +49,36 @@ class CourseCurriculum:
         slots = (self.count[ids] + seq) % 16
         self.outcomes[ids[keep], slots[keep]] = success[order[keep]].float()
         self.count += totals
+
+
+class DirectedCurriculum:
+    """Balance families, reserve easy practice, and advance on complete crossings."""
+
+    def __init__(self, atlas, device):
+        specs = [s for _, s in atlas.specs]
+        kinds = sorted({s.kind for s in specs})
+        levels = {k: sorted({s.difficulty for s in specs if s.kind == k}) for k in kinds}
+        self.group = torch.tensor([kinds.index(s.kind) for s in specs], device=device)
+        self.level = torch.tensor([levels[s.kind].index(s.difficulty) for s in specs], device=device)
+        self.maximum = torch.tensor([len(levels[k])-1 for k in kinds], device=device)
+        self.current = torch.zeros_like(self.maximum)
+        self.count = torch.zeros_like(self.current)
+        self.outcomes = torch.zeros_like(self.current)
+
+    def probabilities(self):
+        def balanced(mask):
+            n = torch.zeros_like(self.current).index_add_(0, self.group, mask.long())
+            return mask.float() / n[self.group].clamp_min(1) / len(n)
+
+        return .2 * balanced(self.level == 0) + .8 * balanced(self.level == self.current[self.group])
+
+    def record(self, tile, success):
+        group = self.group[tile]
+        eligible = self.level[tile] == self.current[group]
+        self.count.index_add_(0, group, eligible.long())
+        self.outcomes.index_add_(0, group, (success & eligible).long())
+        ready = self.count >= 32
+        delta = (5*self.outcomes >= 4*self.count).long() - (5*self.outcomes < 2*self.count).long()
+        self.current.copy_(torch.minimum((self.current + ready*delta).clamp_min(0), self.maximum))
+        self.count.masked_fill_(ready, 0)
+        self.outcomes.masked_fill_(ready, 0)

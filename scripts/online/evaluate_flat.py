@@ -65,9 +65,12 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS, speeds=SP
     terminal = e.qpos.new_zeros(e.num_envs, 3)
     # Change only the command while keeping the entire observation fixed.
     alternate = command.clone()
-    alternate[:, 0] = torch.where(command[:, 0] == 0, speeds[1], 0.0)
+    alternate[:, 0] = torch.where(command[:, 0] == 0, speeds[min(1, len(speeds)-1)], 0.0)
     response = e.qpos.new_zeros(e.num_envs)
     torque = wp.to_torch(e.sim.wp_data.qfrc_actuator)[:, 6:]
+    quality = e.qpos.new_zeros(e.num_envs, 5)
+    streak = torch.zeros_like(air_steps)
+    longest = streak.clone()
     for t in range(steps_limit):
         hist = hist.roll(-1, 1)
         hist[:, -1] = proprioception(state, e.joints.default, prev)
@@ -79,6 +82,12 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS, speeds=SP
             idx = len(actions) - 1
             ids = slice(idx * size, (idx + 1) * size)
             response[ids] += (other - actions[-1]).abs().mean(1) * alive[ids]
+        if probes:
+            ref = slice(3 * size, 4 * size)
+            for i, net in enumerate(actors[3:], 4):
+                same = initial.transform(net.mean(hist[ref], mask, command))
+                diff = (same - actions[3]).abs().mean(1) * alive[ref]
+                quality[i*size:(i+1)*size, int(t >= HISTORY-1)] += diff
         state, prev, fall, _ = e.step(torch.cat(actions))
         s = unpack(state)
         vel = mv(heading(s[1]).mT, s[3])[:, :2]
@@ -99,6 +108,12 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS, speeds=SP
         air_steps = torch.where(contact, 0, air_steps + 1)
         seen_contact |= contact
         slip = (current - feet)[:, :, :2].norm(dim=-1) / CONTROL_DT
+        streak = torch.where(valid[:, None] & contact & (slip > .2), streak + 1, 0)
+        longest = torch.maximum(longest, streak)
+        swing = ~contact & (air_steps >= 3)
+        quality[:, 2] += state[:, 2] * alive
+        quality[:, 3] += (current[:, :, 2] * swing).sum(1) * alive
+        quality[:, 4] += swing.sum(1) * alive
         power = (torque * s[-1]).abs().sum(1)
         sums += (
             torch.stack(
@@ -131,7 +146,18 @@ def evaluate(checkpoint, *, probes=None, seed=2741, steps_limit=STEPS, speeds=SP
             steps, err, vx, slip, count, power = sums[ids].sum(0).tolist()
             falls = (~alive[ids]).sum().item()
             z, pitch_sin, end_vx = (terminal[ids].sum(0) / max(1, falls)).tolist()
+            ref_ids = slice(3*size+j*REPEATS, 3*size+(j+1)*REPEATS)
+            counts = sums[ref_ids, 0]
+            cold = counts.clamp_max(HISTORY-1).sum().item()
+            full = counts.sum().item() - cold
+            q = quality[ids].sum(0).tolist()
             yield {
+                "cold_action_mae_vs_ema": q[0]/cold if i >= 4 else None,
+                "full_action_mae_vs_ema": q[1]/full if i >= 4 and full else None,
+                "height_m": q[2]/steps,
+                "swing_sole_m": q[3]/q[4] if q[4] else None,
+                "max_loaded_slip_s_above_0.2": longest[ids].max().item()*CONTROL_DT,
+                "min_alternations": alternations[ids].min().item(),
                 "iteration": checkpoint["iteration"],
                 "mode": name,
                 "speed": speed,
