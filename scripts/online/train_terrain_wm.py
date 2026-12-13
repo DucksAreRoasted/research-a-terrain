@@ -663,7 +663,7 @@ def parse_training_args(argv=None):
     parser.add_argument("--check-graph", action="store_true")
     parser.add_argument("--actor-compiler", choices=("inductor", "aot_eager", "eager"))
     parser.add_argument("--benchmark-only", action="store_true", help="Short throughput check without validation")
-    parser.add_argument("--amp", choices=("none", "bf16"), default="none",
+    parser.add_argument("--amp", choices=("none", "bf16"),
                         help="Use BF16 inside the terrain actor, critic and contact dynamics MLPs")
     parser.add_argument("--fpm-query-block", type=int, default=128,
                         help="Fixed predictor batch for collection and imagined terrain queries")
@@ -774,6 +774,9 @@ def parse_training_args(argv=None):
                 parser.error("Cannot change --envs on resume. The checkpoint stores one state per world.")
             args.c_profile = profile
         overrides = set()
+        if restart["config"].get("tgi_cold") and args.amp is not None:
+            # A paired fork may change MLP autocast without resetting FP32 state.
+            overrides.add("amp")
         if restart["config"].get("unified_c"):
             # Old checkpoints predate the kinematics selector. Preserve their
             # original execution mode unless switching it explicitly.
@@ -790,6 +793,7 @@ def parse_training_args(argv=None):
                 continue
             if key not in ("checkpoint", "output", "rounds", "resume") and key in restart["run"]:
                 setattr(args, key, restart["run"][key])
+    args.amp = args.amp or "none"
     args.landing_backend = args.landing_backend or "scene"
     if args.support_replay and not args.tgi_cold:
         parser.error("Support replay requires TGI cold")
@@ -1064,7 +1068,9 @@ def main():
         training=True,
         seed=args.seed,
     )
-    print(json.dumps(dict(physics_step_graph=env.sim.step_graph is not None, wm_backend=args.wm_backend, actor_backend=args.actor_backend)), flush=True)
+    print(json.dumps(dict(physics_step_graph=env.sim.step_graph is not None,
+                          wm_backend=args.wm_backend, actor_backend=args.actor_backend,
+                          actor_compiler=args.actor_compiler, amp=args.amp)), flush=True)
     if tgi and checkpoint.get("course_sampler") is not None:
         saved = checkpoint["course_sampler"]
         same_floor = checkpoint["config"].get("pit_floor", False) == args.pit_floor

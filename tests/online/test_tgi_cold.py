@@ -133,3 +133,22 @@ def test_support_replay_respects_causality_and_valid_windows():
     replay.count += 1
     with pytest.raises(RuntimeError):
         sampler.sample(12, generator=None)
+
+
+@pytest.mark.parametrize("saved,override,expected", [
+    ("none", "bf16", "bf16"), ("bf16", None, "bf16"),
+    ("bf16", "none", "none"), ("none", None, "none"),
+])
+def test_precision_override_for_paired_resume(monkeypatch, saved, override, expected):
+    state = {
+        "round": 1514, "restart": True,
+        "config": {"continuous_course": True, "tgi_cold": True},
+        "run": {"tgi_cold": True, "from_scratch": True, "amp": saved,
+                "wm_backend": "cuda-graph", "actor_backend": "cuda-graph",
+                "envs": 4096, "seed": 108},
+    }
+    monkeypatch.setattr(torch, "load", lambda *a, **kw: state)
+    options = ["--amp", override] if override else []
+    _, args, _ = parse_training_args(["--resume", "cp.pt", "run", *options])
+    assert args.amp == expected and args.eval_seed == 111
+    assert args.wm_backend == args.actor_backend == "cuda-graph"
