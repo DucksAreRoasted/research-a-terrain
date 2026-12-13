@@ -65,6 +65,7 @@ class GpuCourseDepth:
         self.truth_map = truth_map
         self.mark_unknown = mark_unknown
         self.device = torch.device(device)
+        self.noise_seed = None
         self.archive_size = replay_capacity + DEPTH_AGE + 1
         self.capacity = cache_frames if replay_capacity else WINDOW
         if self.capacity < WINDOW:
@@ -137,6 +138,19 @@ class GpuCourseDepth:
         self.coverage = torch.zeros(
             len(self.groups), 2, device=device, dtype=torch.long
         )
+
+    def enable_noise(self, n, seed):
+        from research_a.online.sensor_noise import calibration, DEPTH_STD_M
+        self.noise_seed = seed
+        self.calibration = calibration(n, seed, self.device)
+        self.surfaces.set_noise(*self.calibration, DEPTH_STD_M)
+        self.imu_rng = torch.Generator(device=self.device).manual_seed(seed + 1)
+
+    def camera_keys(self, rows, tick):
+        if self.noise_seed is None:
+            return None
+        from research_a.online.sensor_noise import exposure_keys
+        return exposure_keys(rows, tick, self.noise_seed)
 
     def features(self, state, refs, command=None, *, per_row=False, details=None, ages=None):
         # Preserve outer no_grad during collection. No parameter gradients enter
@@ -306,7 +320,7 @@ class GpuCourseDepth:
         exposed = scheduled.nonzero().flatten()
         self.sequence[exposed] += 1
         slots = (exposed * self.capacity + self.sequence[exposed] % self.capacity).int()
-        self.surfaces.write(slots, position[exposed], rotation[exposed])
+        self.surfaces.write(slots, position[exposed], rotation[exposed], keys=self.camera_keys(exposed, tick))
         self.physical_exposures += len(exposed)
         self.slot_ticks[slots] = tick
         self.slot_episodes[slots] = episodes[exposed]
@@ -396,12 +410,13 @@ class GpuCourseDepth:
                 replacements,
                 self.position_at[row_ids, col_ids],
                 self.rotation_at[row_ids, col_ids],
+                keys=self.camera_keys(row_ids, self.ticks[row_ids, col_ids]),
             )
             self.rebuilt_exposures += len(unique)
             refs[which, column] = replacements[inverse]
         refs.masked_fill_(~expected, -1)
         return GpuImaginedDepth(
-            self, refs, stamps, starts, steps, recorded, scratch[:, WINDOW:]
+            self, refs, stamps, starts, steps, recorded, scratch[:, WINDOW:], rows
         )
 
     def metrics(self):
@@ -430,13 +445,14 @@ class GpuCourseDepth:
 
 
 class GpuImaginedDepth:
-    def __init__(self, sensor, refs, stamps, starts, steps, recorded, scratch):
+    def __init__(self, sensor, refs, stamps, starts, steps, recorded, scratch, rows=None):
         self.sensor = sensor
         self.generation = sensor.generation
         self.refs = refs
         self.stamps = stamps
         self.start = starts
         self.steps = steps
+        self.rows = rows
         self.recorded = recorded
         self.scratch = scratch
         self.offset = 0
@@ -467,7 +483,8 @@ class GpuImaginedDepth:
             )
             slots = self.scratch[exposed, (self.offset - 1) // EXPOSURE_STEPS]
             self.sensor.surfaces.write(
-                slots.contiguous(), state[0][exposed], state[1][exposed]
+                slots.contiguous(), state[0][exposed], state[1][exposed],
+                keys=None if self.rows is None else self.sensor.camera_keys(self.rows[exposed], now[exposed])
             )
             self.refs[exposed] = torch.cat((slots[:, None], self.refs[exposed, :-1]), 1)
             self.stamps[exposed] = torch.cat(
@@ -501,10 +518,11 @@ class GpuImaginedDepth:
 class FixedImaginedDepth:
     """Keep exposure scheduling on device so a captured rollout has a fixed shape."""
 
-    def __init__(self, sensor, refs, stamps, starts, steps, scratch):
+    def __init__(self, sensor, refs, stamps, starts, steps, scratch, rows=None):
         self.sensor = sensor
         self.generation = sensor.generation
         self.refs, self.stamps = refs, stamps
+        self.rows = rows
         self.start, self.steps, self.scratch = starts, steps, scratch
         self.offset = 0
         self.exposures = starts.new_zeros(())
@@ -532,7 +550,8 @@ class FixedImaginedDepth:
         if self.offset and self.sensor.refresh_imagination:
             active = (self.steps + self.offset) % EXPOSURE_STEPS == 0
             slots = self.scratch[:, (self.offset - 1) // EXPOSURE_STEPS].contiguous()
-            self.sensor.surfaces.write_masked(slots, state[0], state[1], active)
+            self.sensor.surfaces.write_masked(slots, state[0], state[1], active,
+                                              keys=self.sensor.camera_keys(self.rows, now))
             self.refs = torch.where(
                 active[:, None],
                 torch.cat((slots[:, None], self.refs[:, :-1]), 1),

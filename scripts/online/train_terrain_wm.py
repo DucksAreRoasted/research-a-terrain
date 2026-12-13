@@ -124,9 +124,11 @@ def imagined_step(
             reward = reward + 2*(following[0][:, 0]-state[0][:, 0]).clamp(-.02,.02) - (1-survival)
     else:
         survival = course_survival(geo, following)
-    next_history = torch.cat(
-        (history[:, 1:], frame(following, joints.default, target)[:, None]), 1
-    )
+    next_frame = frame(following, joints.default, target)
+    if getattr(actor, "sensor_noise", False):
+        from research_a.online.sensor_noise import imu
+        next_frame = imu(next_frame)
+    next_history = torch.cat((history[:, 1:], next_frame[:, None]), 1)
     next_mask = torch.cat((mask[:, 1:], torch.ones_like(mask[:, :1])), 1)
     return (
         following,
@@ -261,6 +263,9 @@ class CourseActorGraph:
             key: torch.empty_like(getattr(depth, key))
             for key in ("refs", "stamps", "start", "steps", "scratch")
         }
+
+        if getattr(depth, "rows", None) is not None:
+            self.prefix["rows"] = torch.empty_like(depth.rows)
 
     def run(self, policy, batch, depth):
         if depth.generation != depth.sensor.generation:
@@ -707,6 +712,8 @@ def parse_training_args(argv=None):
     parser.add_argument("--c-profile", choices=("formal", "laptop"),
                         help="C training scale: formal (4096+) or laptop (default 64)")
     parser.add_argument("--vary-commands", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--sensor-noise", action="store_true",
+                        help="Perturb camera extrinsics, depth and gravity/gyro inputs")
     parser.add_argument("--physical-noise", type=float, default=.1)
     parser.add_argument("--support-replay", action="store_true",
                         help="Reserve up to 25%% of model and imagination starts for moving single support until gait unlock")
@@ -803,6 +810,8 @@ def parse_training_args(argv=None):
         args.eval_seed = args.seed + 3
     if args.envs is None:
         args.envs = FORMAL_MIN_ENVS
+    if args.sensor_noise and not args.tgi_cold:
+        parser.error("Sensor noise requires TGI cold")
     if args.tgi_cold:
         if (args.physical_ppo or args.unified_c or args.keep_history or args.terrain_adapter
                 or args.recovery_starts or args.freeze_wm or args.fpm_weights
@@ -1139,6 +1148,7 @@ def main():
         if actor.adapt is not None:
             actor.adapt = BFloatMLP(*actor.adapt)
         model.net = BFloatMLP(*model.net)
+    actor.sensor_noise = args.sensor_noise
     policy = Imagination(actor, model, geo, env.joints, args)
     if args.amp == "bf16":
         policy.critic = BFloatMLP(*policy.critic)
@@ -1182,6 +1192,10 @@ def main():
         depth.fpm_version = -1
     if depth is not None:
         depth.record_windows = args.record_depth_windows
+    if args.sensor_noise:
+        if not isinstance(depth, GpuCourseDepth) or depth.truth_map is not None:
+            parser.error("Sensor noise requires GPU camera PSTM")
+        depth.enable_noise(args.envs, args.seed + 3021)
     collector = Collector(env, actor, seed=args.seed + 1, course=geo, depth=depth)
     if args.unified_c:
         collector.mirror = policy.mirror
@@ -1264,6 +1278,8 @@ def main():
     from research_a.online import course_restart
     generators = dict(batch=rng, starts=start_rng, commands=command_rng, fpm=fpm_rng,
                       env=env.rng, collector=collector.generator)
+    if args.sensor_noise:
+        generators["imu"] = depth.imu_rng
     wm_updates, actor_updates = 0, 0
     progress = {}
     if restart is not None:

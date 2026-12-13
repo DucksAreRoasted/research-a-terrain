@@ -65,6 +65,10 @@ def render(
     frames: Frames,
     points: wp.array2d(dtype=wp.vec3),
     roi: wp.array(dtype=wp.vec4),
+    keys: wp.array2d(dtype=wp.int32),
+    shifts: wp.array(dtype=wp.vec3),
+    tilts: wp.array(dtype=wp.mat33),
+    sigma: float,
 ):
     row, y, x = wp.tid()
     if not active[row]:
@@ -73,16 +77,25 @@ def render(
     r = frames.rotations[slot]
     origin = frames.positions[slot] + r @ MOUNT_WP
     ray = rays[y, x]
+    direction = r @ ray
+    if keys.shape[0] > 0:
+        robot = keys[row, 0]
+        origin = origin + r @ shifts[robot]
+        direction = r @ (tilts[robot] @ ray)
     if roi.shape[0] > 0:
-        if not near_window(origin, r @ ray, roi[row]):
+        if not near_window(origin, direction, roi[row]):
             frames.depth[slot, y, x] = float(wp.NAN)
             points[row, y * W + x] = wp.vec3(0.0, 0.0, float(wp.NAN))
             return
-    hit = wp.mesh_query_ray(mesh, origin, r @ ray, 4.0)
+    hit = wp.mesh_query_ray(mesh, origin, direction, 4.0)
     depth = float(wp.NAN)
     point = wp.vec3(0.0, 0.0, float(wp.NAN))
     if hit.result and hit.t > 0.05 and hit.t < 4.0:
         depth = hit.t
+        if keys.shape[0] > 0:
+            rng = wp.rand_init(keys[row, 1], y * W + x)
+            depth = wp.clamp(depth + sigma * wp.randn(rng), 0.05, 4.0)
+        # The reconstruction uses nominal calibration, not privileged true rays.
         p = unproject(ray, depth, r)
         if p[0] >= 0.0 and p[0] < 3.0 and wp.abs(p[1]) < 1.5:
             point = p
@@ -330,6 +343,10 @@ class GpuDepthSurfaces:
             camera_rays().astype(np.float32), dtype=wp.vec3, ndim=2, device=str(device)
         )
         self.full = wp.empty(0, dtype=wp.vec4, device=str(device))
+        self.empty_keys = wp.empty((0, 2), dtype=wp.int32, device=str(device))
+        self.shifts = wp.empty(0, dtype=wp.vec3, device=str(device))
+        self.tilts = wp.empty(0, dtype=wp.mat33, device=str(device))
+        self.sigma = 0.0
         self.frames = Frames()
         self.frames.depth = wp.empty(
             (slots, HEIGHT, WIDTH), dtype=wp.float32, device=str(device)
@@ -343,6 +360,11 @@ class GpuDepthSurfaces:
             (slots, 12 * 12, 4), dtype=wp.int32, device=str(device)
         )
 
+    def set_noise(self, shifts, tilts, sigma):
+        self.shifts = wp.from_torch(shifts, dtype=wp.vec3)
+        self.tilts = wp.from_torch(tilts, dtype=wp.mat33)
+        self.sigma = sigma
+
     def stream(self):
         return wp.ScopedStream(
             wp.stream_from_torch(torch.cuda.current_stream(self.device)),
@@ -350,15 +372,18 @@ class GpuDepthSurfaces:
         )
 
     @torch.no_grad()
-    def write(self, slots, positions, rotations):
+    def write(self, slots, positions, rotations, *, keys=None):
         # Chunk physical exposures to bound temporary storage.
+        offset = 0
         for refs, xyz, rot in zip(
             slots.split(512), positions.split(512), rotations.split(512), strict=True
         ):
-            self.write_masked(refs, xyz, rot, torch.ones_like(refs, dtype=torch.bool))
+            chunk = None if keys is None else keys[offset:offset+len(refs)]
+            self.write_masked(refs, xyz, rot, torch.ones_like(refs, dtype=torch.bool), keys=chunk)
+            offset += len(refs)
 
     @torch.no_grad()
-    def write_masked(self, slots, positions, rotations, active, *, roi=None):
+    def write_masked(self, slots, positions, rotations, active, *, roi=None, keys=None):
         count = len(slots)
         if count == 0:
             return
@@ -381,7 +406,9 @@ class GpuDepthSurfaces:
                 render,
                 (count, HEIGHT, WIDTH),
                 [self.mesh.id, self.rays, refs, enabled, self.frames, xyz,
-                 self.full if roi is None else wp.from_torch(roi, dtype=wp.vec4)],
+                 self.full if roi is None else wp.from_torch(roi, dtype=wp.vec4),
+                 self.empty_keys if keys is None else wp.from_torch(keys, dtype=wp.int32),
+                 self.shifts, self.tilts, self.sigma],
                 device=str(self.device),
             )
             wp.launch(

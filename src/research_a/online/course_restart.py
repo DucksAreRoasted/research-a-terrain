@@ -85,7 +85,8 @@ def restore_camera(depth, state):
     rows, cols, slots = rows[live], cols[live], slots[live]
     depth.slot_episodes[slots] = depth.episodes[rows, cols]
     depth.surfaces.write(
-        slots.int(), depth.position_at[rows, cols], depth.rotation_at[rows, cols]
+        slots.int(), depth.position_at[rows, cols], depth.rotation_at[rows, cols],
+        keys=depth.camera_keys(rows, depth.ticks[rows, cols])
     )
 
 

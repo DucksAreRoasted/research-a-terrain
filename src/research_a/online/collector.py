@@ -134,6 +134,9 @@ class Collector:
                         extras["explore"] = cold.explore
             previous = e.joints.from_controls(e.ctrl)
             frame = proprioception(state, e.joints.default, previous)
+            if getattr(self.depth, "noise_seed", None) is not None:
+                from research_a.online.sensor_noise import imu
+                frame = imu(frame, self.depth.imu_rng)
             self.history = self.history.roll(-1, 1)
             self.history[:, -1] = frame
             mask = e.steps[:, None] >= self.lag
