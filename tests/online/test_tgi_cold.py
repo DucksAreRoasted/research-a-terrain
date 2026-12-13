@@ -19,7 +19,13 @@ def test_profile():
     assert args.from_scratch and not args.physical_ppo and not args.keep_history
     assert args.envs >= 4096 and args.steps is None and args.wm_warmup == 300
     assert args.imag_noise == 0.2 and args.physical_noise == 0.1
+    assert args.eval_seed == args.seed + 3 and args.support_from == 1
+    duplicate = parse("--seed", "109", "--eval-seed", "111",
+                      "--support-replay", "--support-from", "1515")
+    assert (duplicate.seed, duplicate.eval_seed, duplicate.support_from) == (109, 111, 1515)
     for bad in (
+        ["--support-from", "1515"],
+        ["--support-replay", "--support-from", "0"],
         ["--unified-c"],
         ["--physical-ppo"],
         ["--envs", "64"],

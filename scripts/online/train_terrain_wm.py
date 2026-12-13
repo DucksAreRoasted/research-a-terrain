@@ -710,6 +710,10 @@ def parse_training_args(argv=None):
     parser.add_argument("--physical-noise", type=float, default=.1)
     parser.add_argument("--support-replay", action="store_true",
                         help="Reserve up to 25%% of model and imagination starts for moving single support until gait unlock")
+    parser.add_argument("--support-from", type=int, default=1,
+                        help="First absolute round eligible for support replay")
+    parser.add_argument("--eval-seed", type=int,
+                        help="Hold evaluation starts fixed independently of the training seed")
     parser.add_argument("--ar-probability", type=float, default=.1)
     parser.add_argument("--symmetry-weight", type=float, default=2.)
     parser.add_argument("--imag-weight", type=float, default=.1)
@@ -789,6 +793,10 @@ def parse_training_args(argv=None):
     args.landing_backend = args.landing_backend or "scene"
     if args.support_replay and not args.tgi_cold:
         parser.error("Support replay requires TGI cold")
+    if args.support_from < 1 or (args.support_from != 1 and not args.support_replay):
+        parser.error("A delayed start requires --support-replay and a positive round")
+    if args.eval_seed is None:
+        args.eval_seed = args.seed + 3
     if args.envs is None:
         args.envs = FORMAL_MIN_ENVS
     if args.tgi_cold:
@@ -1212,7 +1220,7 @@ def main():
                     config,
                     args.eval_rows,
                     args.episode_steps,
-                    args.seed + 3,
+                    args.eval_seed,
                     actor_observation=args.actor_observation,
                     pstm_backend=args.pstm_backend, query_layout=args.query_layout, fpm_weights=fpm_weights,
                     fpm_online=args.fpm_online, fpm_active=fpm_active,
@@ -1310,7 +1318,7 @@ def main():
                 collected = perf_counter()
             losses = []
             sampler = collector.replay
-            if args.support_replay and not env.curriculum.unlocked:
+            if args.support_replay and iteration >= args.support_from and not env.curriculum.unlocked:
                 from research_a.online.tgi_cold import SupportReplay
                 sampler = SupportReplay(collector.replay)
             for _ in range(0 if args.freeze_wm or (ppo and not continuous) else args.wm_updates):
@@ -1477,7 +1485,7 @@ def main():
                 with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
                     evaluation_config = dict(config, scan_source="pstm") if env.continuous else config
                     outcomes = evaluate(
-                        policy.ema, evaluation_config, args.eval_rows, args.episode_steps, args.seed + 3,
+                        policy.ema, evaluation_config, args.eval_rows, args.episode_steps, args.eval_seed,
                         repeats=args.eval_repeats, actor_observation=args.actor_observation,
                         pstm_backend=args.pstm_backend, query_layout=args.query_layout,
                         fpm_weights=fpm_weights, fpm_online=args.fpm_online, fpm_active=fpm_active,
@@ -1552,7 +1560,7 @@ def main():
                     config,
                     args.eval_rows,
                     args.episode_steps,
-                    args.seed + 3,
+                    args.eval_seed,
                     actor_observation=args.actor_observation,
                     pstm_backend=args.pstm_backend, query_layout=args.query_layout, fpm_weights=fpm_weights,
                     fpm_online=args.fpm_online, fpm_active=fpm_active,
