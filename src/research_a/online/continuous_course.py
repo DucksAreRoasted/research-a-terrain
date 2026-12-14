@@ -22,7 +22,8 @@ def scaled_spec(cfg, level):
 def scaled_patch(cfg):
     _, level, profile = cfg.profile.split("/", 2)
     scale = int(level) / (LEVELS - 1)
-    parts, spawn = generate_patch(replace(cfg, profile=profile))
+    base_profile = "random_boxes_v2" if profile == "random_boxes_v2_legacy" else profile
+    parts, spawn = generate_patch(replace(cfg, profile=base_profile))
     if scale == 1:
         return parts, spawn
     if scale == 0:
@@ -47,13 +48,25 @@ def scaled_patch(cfg):
         # A seeded nested subset adds obstacles without moving existing ones.
         boxes = parts[3:]
         order = np.random.default_rng(cfg.seed).permutation(len(boxes))
+        if profile == "random_boxes_v2":
+            # Keep the first crossing even at level 1. Add the other crossings
+            # in travel order, then fill the remaining area in seeded order.
+            center = spawn[1]
+            crossings = sorted(
+                (i for i, b in enumerate(boxes) if b.top[:, 1].min() <= center <= b.top[:, 1].max()),
+                key=lambda i: boxes[i].top[:, 0].min(),
+            )
+            order = crossings + [i for i in order if i not in crossings]
         keep = set(order[: int(np.ceil(scale * len(boxes)))])
         parts = parts[:3] + [box for i, box in enumerate(boxes) if i in keep]
     return parts, spawn
 
 
-def expand_specs(specs):
+def expand_specs(specs, *, center_first=True):
     for name, cfg in specs:
+        # Pre-change v2 checkpoints used a uniform subset at intermediate levels.
+        if not center_first and cfg.profile == "random_boxes_v2":
+            cfg = replace(cfg, profile="random_boxes_v2_legacy")
         for level in range(LEVELS):
             yield f"{name}_level{level:02d}", scaled_spec(cfg, level)
 

@@ -74,12 +74,15 @@ def frame(state, default, target):
     return torch.cat((-r[:, 2, :], mv(r.mT, v), w, q - default, dq, target), 1)
 
 
-def flat_returns(rewards, survival, values, events=None):
+def flat_returns(rewards, survival, values, events=None, *, event_delay=0):
+    """Delay only the actor bootstrap. The horizon still caps the continuation."""
+    if event_delay < 0:
+        raise ValueError("Negative event delay")
     g = values[-1]
     returns = []
     for t in reversed(range(len(rewards))):
-        if events is not None:
-            g = torch.where(events[t], values[t + 1], g)
+        if events is not None and t >= event_delay:
+            g = torch.where(events[t - event_delay], values[t + 1], g)
         g = rewards[t] + 0.99 * survival[t] * g
         returns.append(g)
     lam = values[-1].detach()

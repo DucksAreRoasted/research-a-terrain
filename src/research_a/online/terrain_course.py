@@ -48,7 +48,7 @@ def stage_specs(stage, split, rows, variants=1, *, box_layout="v1"):
         if stage in kinds:
             if cfg.kind in kinds[stage]:
                 yield stage + "_" + name, replace(cfg, profile="transfer_" + stage)
-        elif stage == "D" and cfg.kind == "random_boxes" and box_layout == "v2":
+        elif stage in (None, "D") and cfg.kind == "random_boxes" and box_layout == "v2":
             yield name + "_boxes_v2", replace(cfg, profile="random_boxes_v2")
         else:
             yield name, cfg

@@ -89,7 +89,8 @@ def main():
         p.error("--steps must be positive")
     cp = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
     atlas = TerrainCourse(
-        stage_specs("D", "validation", args.rows), pit_floor=cp["config"]["pit_floor"]
+        stage_specs("D", "validation", args.rows, box_layout=cp["config"].get("box_layout", "v1")),
+        pit_floor=cp["config"]["pit_floor"],
     )
     geo = CourseGeometry(
         flat_model(foot_sensors=True, terrain=atlas, ground_plane=False),

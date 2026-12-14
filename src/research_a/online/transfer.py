@@ -27,18 +27,55 @@ def migrate_e6(source, actor):
     return weights
 
 
-def save_round(directory, snapshot, *, best=False):
+def full_milestone(step, *, legacy=False):
+    """Absolute rounds, including when continuing a previous run."""
+    if not legacy:
+        return step > 0 and step % 5000 == 0
+    # Historical run summaries must still check the original schedule.
+    if step <= 2000:
+        return step == 2000
+    if step <= 4000:
+        return step % 1000 == 0
+    if step <= 10000:
+        return step % 2000 == 0
+    return step % 5000 == 0
+
+
+def research_weights(snapshot):
+    """Portable evaluation checkpoint. Excludes simulator, replay and optimizer state."""
+    keys = ("round", "config", "run", "progress", "model", "actor", "ema",
+            "critic", "fpm", "fpm_round", "fpm_active")
+    return {**{k: snapshot[k] for k in keys}, "weights_only": True}
+
+
+def save_round(directory, snapshot, *, best=False, tiered=False, final=False):
     directory = Path(directory)
-    target = directory / f"models_{snapshot['round']}.pt"
+    step = snapshot["round"]
+    numbered = not tiered or final or full_milestone(step)
+    # Keep the latest resumable even between milestones. Only numbered full
+    # snapshots should be picked up by the external models_*.pt archiver.
+    target = directory / (f"models_{step}.pt" if numbered else "latest.pt")
     tmp = directory / ".checkpoint.tmp"
+    if tiered:
+        torch.save(research_weights(snapshot), tmp)
+        tmp.replace(directory / f"weights_{step}.pt")
     torch.save(snapshot, tmp)
-    tmp.replace(target)
-    for alias in (["latest", "best"] if best else ["latest"]):
+
+    def publish(source, alias):
         link = directory / f".{alias}.tmp"
         link.unlink(missing_ok=True)
-        os.link(target, link)
+        os.link(source, link)
         link.replace(directory / f"{alias}.pt")
         link.unlink(missing_ok=True)
+
+    latest = directory / "latest.pt"
+    if tiered and latest.exists():
+        publish(latest, "previous")
+    tmp.replace(target)
+    if target != latest:
+        publish(target, "latest")
+    if best:
+        publish(target, "best")
 
 
 def protect_gait(actor):

@@ -18,18 +18,20 @@ from research_a.online.transfer_holdout import geometry_id
 ARMS = ("observed", "flattened", "filled", "centers_only", "constant", "nominal")
 
 
-def layouts(block=0):
+def layouts(block=0, *, box_layout="v1"):
     if block < 0:
         raise ValueError("Negative layout block")
-    specs = list(stage_specs("D", "validation", [1, 3, 5, 7, 9]))
+    specs = list(stage_specs("D", "validation", [1, 3, 5, 7, 9], box_layout=box_layout))
     known = {
         geometry_id(cfg)
         for split, n, variants in (("train", 12, 2), ("validation", 10, 1))
         for _, cfg in course_specs(split, range(n), variants)
     }
-    known.update(
-        geometry_id(c) for _, c in expand_specs(stage_specs("D", "train", [11]))
-    )
+    if box_layout == "v2":
+        known.update(geometry_id(c) for _, c in stage_specs("D", "validation", range(10), box_layout="v2"))
+    for center_first in ((False, True) if box_layout == "v2" else (False,)):
+        train = stage_specs("D", "train", [11], box_layout=box_layout)
+        known.update(geometry_id(c) for _, c in expand_specs(train, center_first=center_first))
     for b in range(block + 1):
         prefix = f"cold_b{b}_" if b else "cold_"
         fresh = [
@@ -102,7 +104,7 @@ def main():
         parser.error(
             "Full diagnostics require active FPM, H windows and an in-range reference"
         )
-    specs = layouts(args.block)
+    specs = layouts(args.block, box_layout=cp["config"].get("box_layout", "v1"))
     arms = ARMS if args.full else ARMS[:2]
     if args.noise_pair:
         arms += ("noisy",)

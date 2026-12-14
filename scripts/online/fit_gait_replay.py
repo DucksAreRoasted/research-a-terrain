@@ -108,8 +108,10 @@ def main():
     atlas = TerrainCourse(
         expand_specs(
             stage_specs(
-                run["transfer_stage"], "train", run["train_rows"], run["variants"]
-            )
+                run["transfer_stage"], "train", run["train_rows"], run["variants"],
+                box_layout=run.get("box_layout", "v1"),
+            ),
+            center_first=run.get("box_center_first", False),
         ),
         pit_floor=run["pit_floor"],
     )

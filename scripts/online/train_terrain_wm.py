@@ -30,7 +30,7 @@ from research_a.online.optimization import tgi_optimizers
 from research_a.online.overlap import Overlap
 from research_a.online.policy import Mirror, flat_returns, frame, frozen
 from research_a.online.replay import FRAME, HISTORY
-from research_a.online.transfer import assess, migrate_e6, protect_gait, save_round
+from research_a.online.transfer import assess, full_milestone, migrate_e6, protect_gait, save_round
 from research_a.online.terrain_course import (
     FINISH,
     HALF_WIDTH,
@@ -99,7 +99,8 @@ def likelihood_ratio(log_probs, labels, values, survival):
 
 
 def imagined_step(
-    actor, critic, wm, geo, joints, state, history, mask, previous, terrain, noise, before=None, command=None
+    actor, critic, wm, geo, joints, state, history, mask, previous, terrain, noise, before=None, command=None,
+    prior_age=None,
 ):
     if actor.tgi_feedback:
         command = geo.command(state) if command is None else command
@@ -115,7 +116,8 @@ def imagined_step(
     target = joints.targets(action)
     following, prediction, force = dynamics_step(wm, geo, state, target, previous, with_force=True)
     contact = prediction[:, 70:72].sigmoid()
-    reward, missing = geo.reward.score(following, command, contact, target, previous, force)
+    reward, missing = geo.reward.score(following, command, contact, target, previous, force,
+                                       prior_age=prior_age)
     if actor.recipe:
         survival = 1 - geo.reward.termination(following, soft=True)
         if actor.rising_edge:
@@ -163,6 +165,8 @@ def imagined_loss(
     history, mask = batch["history"], batch["history_mask"]
     rewards, alive, values, recorded, symmetry = [], [], [], [], []
     before = batch["contact"][:, 0]
+    # Existing stance at an imagination start has unknown age, not a new landing.
+    age = (before.int() * 8) if geo.reward.margin_weight else None
     command = None
     if actor.recipe:
         command = batch["imagination_command"]
@@ -184,6 +188,8 @@ def imagined_loss(
             noise = torch.zeros_like(noise)
         inputs = history.detach(), mask, geo.command(state).detach() if command is None else command
         contact_input = (value_contact, command) if actor.recipe else ((value_contact,) if actor.tgi_feedback else ())
+        if age is not None:
+            contact_input = (*contact_input, age)
         state, previous, history, mask, value, features, reward, survival, terrain, contact, missing, *likelihood = (
             step(
                 actor,
@@ -210,6 +216,8 @@ def imagined_loss(
         before_event = before_event & ~events[-1]
         value_contact = contact
         before = contact.detach()
+        if age is not None:
+            age = torch.where(before >= .5, age + 1, 0)
 
     if actor.tgi_feedback:
         final_features = geo.reward.critic_features(state, value_contact, geo.command(state) if command is None else command)
@@ -220,7 +228,7 @@ def imagined_loss(
             terrain = depth(state) if depth is not None else None
         final_features = observation(actor, geo, state, history, mask, terrain)[2]
     values.append(critic(final_features).squeeze(-1))
-    total, labels = flat_returns(rewards, alive, values, events)
+    total, labels = flat_returns(rewards, alive, values, events, event_delay=geo.reward.touchdown_delay)
     if getattr(actor, "gated", False):
         # The physical minibatch already carries the mirror constraint.
         loss = -total.mean()
@@ -346,9 +354,13 @@ class Imagination:
         self.critic_epochs = args.critic_epochs
         self.check_graph = getattr(args, "check_graph", False)
         self.actor_backend = args.actor_backend
+        compiler = getattr(args, "actor_compiler", "inductor")
+        # Match eager CUDA RNG for IMU noise and preserve autocast rounding.
+        options = ({"fallback_random": True, "emulate_precision_casts": True}
+                   if compiler == "inductor" else None)
         self.actor_step = (
             torch.compile(imagined_step, fullgraph=True, dynamic=False,
-                          backend=getattr(args, "actor_compiler", "inductor"))
+                          backend=compiler, options=options)
             if self.actor_backend != "eager"
             else imagined_step
         )
@@ -639,7 +651,9 @@ def parse_training_args(argv=None):
     parser.add_argument("--variants", type=int, choices=(1, 2), default=None)
     parser.add_argument("--eval-rows", type=int, nargs="*", default=None)
     parser.add_argument("--episode-steps", type=int, default=1050)
-    parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--save-every", type=int, default=500,
+                        help="Snapshot interval. TGI cold saves weights and rolling latest here, "
+                             "with numbered restart files at milestones and on exit.")
     parser.add_argument("--edge-reward", choices=["legacy", "hiking"])
     parser.add_argument("--edge-radius", type=float)
     parser.add_argument("--edge-weight", type=float)
@@ -652,7 +666,7 @@ def parse_training_args(argv=None):
     parser.add_argument("--landing-exploration-std", type=float, choices=(0.8, 1.6))
     parser.add_argument("--transfer-stage", choices=["B", "C", "D"])
     parser.add_argument("--box-layout", choices=["v1", "v2"],
-                        help="Stage D random boxes. Inherit checkpoint layout, default v1.")
+                        help="Stage D boxes. Fresh continuous runs use staggered v2. Resume keeps saved geometry.")
     parser.add_argument("--protect-gait", action="store_true")
     parser.add_argument("--eval-every", type=int, default=None)
     parser.add_argument("--eval-repeats", type=int, default=None)
@@ -666,7 +680,10 @@ def parse_training_args(argv=None):
         "--actor-backend", choices=("eager", "compile", "cuda-graph")
     )
     parser.add_argument("--check-graph", action="store_true")
-    parser.add_argument("--actor-compiler", choices=("inductor", "aot_eager", "eager"))
+    parser.add_argument("--margin-weight", type=float, help="P0 padded sole cost, zero disables")
+    parser.add_argument("--touchdown-delay", type=int, help="P1 extra actor steps after risky contact")
+    parser.add_argument("--actor-compiler", choices=("inductor", "aot_eager", "eager"),
+                        help="Compiler for imagined_step under compile/cuda-graph (default: inductor).")
     parser.add_argument("--benchmark-only", action="store_true", help="Short throughput check without validation")
     parser.add_argument("--amp", choices=("none", "bf16"),
                         help="Use BF16 inside the terrain actor, critic and contact dynamics MLPs")
@@ -760,6 +777,8 @@ def parse_training_args(argv=None):
         if args.from_scratch or args.checkpoint is None:
             parser.error("--resume requires a continuous checkpoint")
         restart = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        if restart.get("weights_only"):
+            parser.error("Evaluation weights cannot resume training. Use latest.pt, previous.pt, best.pt or models_N.pt.")
         if not restart.get("restart") or not restart["config"].get("continuous_course"):
             parser.error("Checkpoint lacks continuous training restart state")
         if not explicit_rounds and restart["config"].get("unified_c"):
@@ -781,6 +800,12 @@ def parse_training_args(argv=None):
                 parser.error("Cannot change --envs on resume. The checkpoint stores one state per world.")
             args.c_profile = profile
         overrides = set()
+        overrides.update(k for k in ("margin_weight", "touchdown_delay") if getattr(args, k) is not None)
+        if args.actor_compiler is not None:
+            overrides.add("actor_compiler")
+        saved_layout = restart["run"].get("box_layout") or restart["config"].get("box_layout", "v1")
+        if args.box_layout and args.box_layout != saved_layout:
+            parser.error("Resume must keep the saved box layout because replay uses the original terrain")
         if restart["config"].get("tgi_cold") and args.amp is not None:
             # A paired fork may change MLP autocast without resetting FP32 state.
             overrides.add("amp")
@@ -800,6 +825,18 @@ def parse_training_args(argv=None):
                 continue
             if key not in ("checkpoint", "output", "rounds", "resume") and key in restart["run"]:
                 setattr(args, key, restart["run"][key])
+    args.actor_compiler = args.actor_compiler or "inductor"
+    new_cold = args.tgi_cold and not args.resume
+    if args.margin_weight is None:
+        args.margin_weight = 2.0 if new_cold else 0.
+    if args.touchdown_delay is None:
+        args.touchdown_delay = 5 if new_cold else 0
+    if not 0 <= args.margin_weight < math.inf or not 0 <= args.touchdown_delay < args.actor_horizon:
+        parser.error("Use a finite nonnegative margin weight and a delay in [0, actor horizon)")
+    if (args.margin_weight or args.touchdown_delay) and not args.tgi_cold:
+        parser.error("Support margin and touchdown delay require TGI cold imagination")
+    if args.from_scratch and not args.unified_c:
+        args.box_layout = saved_layout if args.resume else (args.box_layout or "v2")
     args.amp = args.amp or "none"
     args.landing_backend = args.landing_backend or "scene"
     if args.support_replay and not args.tgi_cold:
@@ -869,7 +906,6 @@ def main():
         if args.checkpoint is None:
             parser.error("Supply a checkpoint or use --from-scratch")
         checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
-    args.actor_compiler = args.actor_compiler or ("eager" if args.from_scratch else "inductor")
     source_tgi = bool(checkpoint["config"].get("tgi_feedback"))
     if args.fpm_bootstrap is None:
         args.fpm_bootstrap = checkpoint.get("run", {}).get("fpm_bootstrap", 1500) if source_tgi else 1500
@@ -998,6 +1034,7 @@ def main():
         parser.error("Representation ablations require the unified from-scratch camera actor")
     config["representation"] = args.representation
     config["rising_edge"] = args.rising_edge
+    config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay)
     config["forward_stride"] = args.forward_stride or config.get("forward_stride", 1)
     config["correction_limit"] = args.correction_limit or config.get("correction_limit", 1.)
     config["terrain_adapter"] = args.terrain_adapter or checkpoint["config"].get("terrain_adapter", False)
@@ -1024,6 +1061,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     run = {
         **vars(args),
+        "tiered_checkpoints": args.tgi_cold,
+        "checkpoint_policy": "5000-last-two" if args.tgi_cold else "all",
+        "first_round": first_round,
         "checkpoint": str(args.checkpoint) if args.checkpoint else None,
         "output": str(args.output),
         "checkpoint_sha256": hashlib.sha256(args.checkpoint.read_bytes()).hexdigest() if args.checkpoint else None,
@@ -1042,7 +1082,10 @@ def main():
                    wm_objective="successor", replay_history=HISTORY)
     if args.from_scratch:
         from research_a.online.continuous_course import expand_specs
-        specs = expand_specs(specs)
+        run["box_center_first"] = (
+            restart["run"].get("box_center_first", False) if restart else args.box_layout == "v2"
+        )
+        specs = expand_specs(specs, center_first=run["box_center_first"])
     if args.recovery_starts:
         bank_path = Path(args.recovery_starts)
         bank = torch.load(bank_path, weights_only=True, map_location="cpu")
@@ -1098,6 +1141,8 @@ def main():
                                 torch.atan2(error.sin(), error.cos()).clamp(-1, 1)), 1)
         geo.command = travel_command
     geo.reward = env.feedback_reward or TerrainReward(geo, env.joints)
+    geo.reward.margin_weight = args.margin_weight
+    geo.reward.touchdown_delay = args.touchdown_delay
     if args.from_scratch:
         config.update(course_fused_actor=True, course_legacy_skip=False)
         actor = StepActor(config).to(env.device)
@@ -1540,7 +1585,8 @@ def main():
                 progress = dict(progress, stop="requested_save")
                 print(json.dumps(dict(stop="requested_save", round=iteration)), flush=True)
             stop = args.transfer_stage and progress.get("stop")
-            if iteration % args.save_every == 0 or iteration == args.rounds or best or stop:
+            if (iteration % args.save_every == 0 or iteration == args.rounds or best or stop
+                    or (args.tgi_cold and full_milestone(iteration))):
                 saving = perf_counter()
                 if env.continuous:
                     (args.output / f"curriculum_{iteration}.json").write_text(
@@ -1569,7 +1615,7 @@ def main():
                         actor_optimizers=[opt.state_dict() for opt in policy.actor_opts],
                         critic_optimizer=policy.critic_opt.state_dict(),
                         ppo_optimizer=ppo.optimizer.state_dict() if ppo else None,
-                    ), best=best,
+                    ), best=best, tiered=args.tgi_cold, final=iteration == args.rounds or bool(stop),
                 )
                 started += perf_counter()-saving
             if stop:

@@ -13,7 +13,7 @@ from research_a.online.terrain_course import CourseGeometry
 
 
 def test_course_truth_matches_mujoco_rays_without_a_floor():
-    atlas = TerrainCourse(course_specs("validation", [0]))
+    atlas = TerrainCourse(course_specs("validation", [0]), pit_floor=False)
     scene = mujoco.MjSpec()
     atlas.add_to(scene)
     model = scene.compile()

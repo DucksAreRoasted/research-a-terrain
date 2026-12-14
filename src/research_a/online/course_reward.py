@@ -9,6 +9,23 @@ from research_a.models.rollout import heading, mv
 from research_a.terrains.geometry import BOTTOM
 from research_a.online.course_grid import BINS, BIN_SIZE, TILE_PITCH
 from research_a.online.tgi_flat import FlatReward
+from research_a.robots.g1 import CONTROL_DT
+
+
+def support_margin_cost(heights, contact, prior_age):
+    """Padded 7 x 5 footprint, ordered heel to toe. Age counts prior loaded ticks."""
+    # Continuous height compatibility, half credit at 3 cm. A narrow strip of
+    # support must not hide an unsupported heel or toe behind a good average.
+    dz = (heights - heights[..., 17:18]) / .03
+    support = (1 + dz.square().square()).reciprocal().unflatten(-1, (7, 5))
+    coverage = support.mean((-2, -1))
+    ends = torch.stack((support[..., :2, :].mean((-2, -1)),
+                        support[..., -2:, :].mean((-2, -1))), -1)
+    deficit = (.8 - coverage).relu().square() + (.6 - ends).relu().square().mean(-1)
+    # Keep a touchdown signal even with immediate bootstrapping. Avoid paying
+    # the policy for lowering its predicted contact probability.
+    phase = torch.where(prior_age < 2, .5, torch.where(prior_age < 8, 1., .25))
+    return (deficit * contact.detach() * phase).sum(-1)
 
 
 class TerrainReward(FlatReward):
@@ -18,6 +35,8 @@ class TerrainReward(FlatReward):
         super().__init__(geo, joints, impact=True)
         self.tgi = tgi
         self.rims = None
+        self.margin_weight = 0.
+        self.touchdown_delay = 0
         self.void_height = BOTTOM if tgi else -2.0
         surface = geo.terrain
         self.columns = surface.columns
@@ -53,6 +72,7 @@ class TerrainReward(FlatReward):
             self.hole_grid = rect((-.3, .3, 5), (-.3, .3, 5))
             self.base_grid = rect((-.3, .9, 7), (-.4, .4, 5))
             self.foot_grid = rect((-.1, .1, 5), (-.04, .04, 3))
+            self.margin_grid = rect((-.125, .125, 7), (-.065, .065, 5))
 
     def _coordinates(self, xy):
         grid = (xy / TILE_PITCH).floor().long()
@@ -175,7 +195,7 @@ class TerrainReward(FlatReward):
         speed = torch.linalg.vector_norm(point_velocity, dim=-1)
         return -CONTROL_DT * self.edge_weight * (depth * (speed + 1e-3)).sum((-1, -2))
 
-    def score(self, state, cmd, contact, target, previous, forces, *, terms=None):
+    def score(self, state, cmd, contact, target, previous, forces, *, terms=None, prior_age=None):
         motion = self.foot_motion(state) if self.rims is not None else None
         foot, orient = self.geo.feet(state) if motion is None else motion[:2]
         xy = foot[..., None, :2] + self.grid @ heading(orient)[..., :2, :2].mT
@@ -187,6 +207,13 @@ class TerrainReward(FlatReward):
         missing = ((rel.abs() - 0.03) / 0.01).sigmoid().mean(-1)
         terrain = height, missing + 1 - support.mean(-1), edge.mean(-1) if motion is None else None
         reward = self(state, cmd, contact, target, previous, forces, terrain, terms=terms, motion=motion)
+        if prior_age is not None and self.margin_weight:
+            padded = foot[..., None, :2] + self.margin_grid @ heading(orient)[..., :2, :2].mT
+            heights = self.sample(padded, all_fields=True)[0]
+            margin = -CONTROL_DT * self.margin_weight * support_margin_cost(heights, contact, prior_age)
+            reward = reward + margin
+            if terms is not None:
+                terms["support_margin"] = margin
         if motion is not None:
             penalty = self.hiking_reward(motion)
             reward = reward + penalty

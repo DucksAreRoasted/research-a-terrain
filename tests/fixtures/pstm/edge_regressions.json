@@ -1,0 +1,76 @@
+{
+  "validation_r04_c02": {
+    "archive_sha256": "697f57df621321dc6df014b35188c466c3b18c224c38ab3dc210e05d18d93e94",
+    "fixture_sha256": "34a677904c19271263bc604370a3b5c032755c6b9fd139ced72c4255a90c8fd2",
+    "dimensions": [
+      44,
+      80,
+      128
+    ],
+    "old": {
+      "all_points": {
+        "surface_points": 7217,
+        "matched_points": 5335,
+        "void_points": 448,
+        "false_surface": 3
+      },
+      "course_near_edges": {
+        "surface_points": 210,
+        "matched_points": 192,
+        "void_points": 214,
+        "false_surface": 3
+      }
+    },
+    "proposed": {
+      "all_points": {
+        "surface_points": 7217,
+        "matched_points": 6187,
+        "void_points": 448,
+        "false_surface": 9
+      },
+      "course_near_edges": {
+        "surface_points": 210,
+        "matched_points": 209,
+        "void_points": 214,
+        "false_surface": 9
+      }
+    }
+  },
+  "validation_r03_c04": {
+    "archive_sha256": "756322617e3752540f2461bfd85dfa5d7fb0d9fc333d41ea6b34f0cb6e4c34d9",
+    "fixture_sha256": "383c4add44ecec0a771733b4620bbfee443e6baf59d2544f4f516f17f9cc4c99",
+    "dimensions": [
+      48,
+      80,
+      128
+    ],
+    "old": {
+      "all_points": {
+        "surface_points": 8259,
+        "matched_points": 6212,
+        "void_points": 1,
+        "false_surface": 0
+      },
+      "course_near_edges": {
+        "surface_points": 527,
+        "matched_points": 466,
+        "void_points": 0,
+        "false_surface": 0
+      }
+    },
+    "proposed": {
+      "all_points": {
+        "surface_points": 8259,
+        "matched_points": 7150,
+        "void_points": 1,
+        "false_surface": 0
+      },
+      "course_near_edges": {
+        "surface_points": 527,
+        "matched_points": 459,
+        "void_points": 0,
+        "false_surface": 0
+      }
+    }
+  }
+}

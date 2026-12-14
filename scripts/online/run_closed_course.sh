@@ -14,8 +14,8 @@ if [[ "$mode" == resume ]]; then
 fi
 common=(--from-scratch --train-rows 11 --variants 1 --query-layout tgi --scan-source pstm
   --course-collision indexed --edge-reward hiking --forward-stride 2 --actor-horizon 32 --depth-cache-frames 24
-  --wm-backend cuda-graph --actor-backend cuda-graph --actor-compiler eager
-  --async-collect --amp bf16 --save-every 500 --eval-every 500)
+  --wm-backend cuda-graph --actor-backend cuda-graph
+  --async-collect --amp none --save-every 500 --eval-every 500)
 full=(--envs 4096 --batch 2048 --actor-batch 2048 --wm-updates 8 --critic-epochs 5
   --fpm-batch 4096 --fpm-steps 8 --fpm-query-block 2048)
 case "$mode" in
