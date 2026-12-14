@@ -12,10 +12,10 @@ from scripts.online.tri_value_phase import realized
 ARMS = ["base", "cm2", "cm1", "features", "contact", "reward_only"]
 
 
-def gains(path):
+def gains(path, arms=ARMS):
     with np.load(path) as z:
         out = {}
-        for arm in ARMS:
+        for arm in arms:
             a = realized(z[arm + "_reward"], z[arm + "_failed"]).sum(0).reshape(6, -1).T
             out[arm] = a - a[:, :1]
         return out
@@ -25,18 +25,18 @@ def anchored(center, changed, base):
     return base + (changed - center)
 
 
-def records(root, ref):
+def records(root, ref, loader=gains):
     maps = pd.read_csv(ref / "maps.csv")
     for split in ["dev", "test"]:
-        centers = gains(root / f"{split}_0.npz")
+        centers = loader(root / f"{split}_0.npz")
         for cm in [-2, -1, 1, 2]:
-            shifts = gains(root / f"{split}_{cm}.npz")
+            shifts = loader(root / f"{split}_{cm}.npz")
             for repeat in [0, 1]:
                 w0, p0 = scores(ref / f"{split}_0_{repeat}.npz")
                 w, p = scores(ref / f"{split}_{cm}_{repeat}.npz")
                 for x, y in [(centers["base"], w0), (shifts["base"], w)]:
                     np.testing.assert_allclose(x, y, rtol=0, atol=2e-5)
-                for arm in ARMS:
+                for arm in centers:
                     for method in ["native", "anchored"]:
                         c, b = centers[arm], shifts[arm]
                         if method == "anchored":
@@ -102,9 +102,9 @@ def summarize(d):
             }
 
 
-def run(root, ref, out):
+def run(root, ref, out, loader=gains):
     out.mkdir(exist_ok=True, parents=True)
-    d = pd.concat(records(root, ref), ignore_index=True)
+    d = pd.concat(records(root, ref, loader), ignore_index=True)
     if d.nodes.isna().any():
         raise ValueError("Missing map records")
     d.to_csv(

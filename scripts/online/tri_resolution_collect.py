@@ -57,7 +57,7 @@ class Mixed:
 
 
 @torch.no_grad()
-def collect(cp, wm, source, ref, out, split):
+def collect(cp, wm, source, ref, out, split, *, variants=None):
     folder = source / split
     meta = json.loads((folder / "protocol.json").read_text())
     assert meta["sha256"] == SHA
@@ -93,6 +93,8 @@ def collect(cp, wm, source, ref, out, split):
             "contact": Mixed(coarse, fine),
             "reward_only": center,
         }
+        if variants is not None:
+            arms = variants(coarse, fine)
         logs = {}
         for name, terrain in arms.items():
             geo.wm_map = terrain
@@ -103,13 +105,19 @@ def collect(cp, wm, source, ref, out, split):
                         x["reward"], f["wm_reward"], rtol=0, atol=2e-5
                     )
                     np.testing.assert_array_equal(x["failed"], f["wm_failed"])
-            for k in ["reward", "failed", "feet", "speed", "support", "hiking_edge"]:
+            fields = (
+                ["reward", "failed"]
+                if variants is not None
+                else ["reward", "failed", "feet", "speed", "support", "hiking_edge"]
+            )
+            for k in fields:
                 if not np.isfinite(x[k]).all():
                     raise ValueError("Nonfinite replay")
                 logs[name + "_" + k] = x[k]
-        if cm == 0:
-            center_feet = logs["base_feet"]
-        np.testing.assert_array_equal(center_feet, logs["reward_only_feet"])
+        if variants is None:
+            if cm == 0:
+                center_feet = logs["base_feet"]
+            np.testing.assert_array_equal(center_feet, logs["reward_only_feet"])
         np.savez_compressed(out / f"{split}_{cm}.npz", **logs)
         print(split, cm, flush=True)
 
