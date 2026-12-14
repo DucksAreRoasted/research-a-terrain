@@ -20,7 +20,9 @@ from scripts.online.tri_probe import PULSES, H, act, forecast, offsets
 TICKS = (150, 300, 450, 600, 750)
 
 
-def branch(cp, actor, wm, row, seed, source, ticks, *, make_env=environment):
+def branch(
+    cp, actor, wm, row, seed, source, ticks, *, make_env=environment, forecast_only=None
+):
     # Tile IDs must remain in their original order for simulation and termination.
     size = source["active"].shape[1]
     n = size * len(ticks)
@@ -57,6 +59,20 @@ def branch(cp, actor, wm, row, seed, source, ticks, *, make_env=environment):
         scan = sensor.observe(grab("state", i), e.steps, e.episode, 75 + i)
     torch.testing.assert_close(scan, grab("scan"), rtol=0, atol=2e-6)
     impulse = offsets(e.joints, n, e.device)
+    if forecast_only is not None:
+        pred = forecast_only(sensor, e, geo, actor, wm, history, scan, impulse)
+        torch.testing.assert_close(
+            pred["wm_target"][0, :n], grab("target")[:n], atol=2e-5, rtol=0
+        )
+        return (
+            [e.atlas.specs[i][1].kind for i in range(6)],
+            keep,
+            {
+                k: v.cpu().numpy()
+                for k, v in pred.items()
+                if k.endswith(("_reward", "_failed", "_target"))
+            },
+        )
     pred = forecast(sensor, e, geo, actor, wm, history, scan, impulse)
     first = grab("target")
     torch.testing.assert_close(pred["wm_target"][0, :n], first[:n], atol=2e-5, rtol=0)
