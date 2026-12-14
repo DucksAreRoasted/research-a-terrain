@@ -129,7 +129,7 @@ def imagined_step(
     next_frame = frame(following, joints.default, target)
     if getattr(actor, "sensor_noise", False):
         from research_a.online.sensor_noise import imu
-        next_frame = imu(next_frame)
+        next_frame = imu(next_frame, paired=getattr(geo, "tri_paired", False))
     next_history = torch.cat((history[:, 1:], next_frame[:, None]), 1)
     next_mask = torch.cat((mask[:, 1:], torch.ones_like(mask[:, :1])), 1)
     return (
@@ -159,6 +159,7 @@ def imagined_loss(
     horizon,
     depth=None,
     step=imagined_step,
+    tri_trace=None,
 ):
     state = unpack(batch["state"][:, 0])
     previous = batch["previous"][:, 0]
@@ -184,6 +185,8 @@ def imagined_loss(
         noise = torch.randn(
             (len(history), 29), device=history.device, dtype=history.dtype
         )
+        if getattr(geo, "tri_paired", False):
+            noise = noise[:len(noise)//2].repeat(2, 1)
         if actor.recipe and not actor.lr_coef:
             noise = torch.zeros_like(noise)
         inputs = history.detach(), mask, geo.command(state).detach() if command is None else command
@@ -206,6 +209,8 @@ def imagined_loss(
                 *contact_input,
             )
         )
+        if tri_trace is not None:
+            tri_trace.append((terrain.detach(), previous.detach(), survival.detach()))
         log_probs.extend(likelihood)
         values.append(value)
         recorded.append(features.detach())
@@ -383,7 +388,8 @@ class Imagination:
             self.actor_step,
         )
 
-    def update(self, batch, horizon, depth=None):
+    def update(self, batch, horizon, depth=None, *, tri=None, pair=None, tri_weight=0.):
+        tri_stats = {"tri_pairs": 0} if tri is not None else {}
         if self.actor_backend == "cuda-graph" and (
             self.graph is None or self.graph.horizon != horizon
         ):
@@ -436,6 +442,21 @@ class Imagination:
                 raise FloatingPointError("Nonfinite course imagination")
             if self.graph is None:
                 loss.backward()
+            if pair is not None:
+                # The captured original backward has completed. Add both edited
+                # branches before clipping and take exactly one optimizer step.
+                from research_a.online.tri import actor_stream, mix_gradients, paired_metrics
+                stream = self.graph.stream if self.graph is not None else None
+                with actor_stream(stream), torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                    trace = []
+                    edited, _, _, _ = imagined_loss(
+                        self.actor, self.critic, self.wm, tri.geo, self.joints,
+                        self.mirror, pair.batch, horizon, pair.depth, tri_trace=trace,
+                    )
+                    loss, tri_stats = mix_gradients(
+                        self.actor, loss, edited, tri_weight, len(pair.indices)
+                    )
+                    tri_stats.update(paired_metrics(trace))
         actor_grad = nn.utils.clip_grad_norm_(
             self.actor.parameters(), 1.0, error_if_nonfinite=True
         )
@@ -469,6 +490,7 @@ class Imagination:
                 self.critic_opt.step()
         return {
             "touchdown_event_fraction": event_rate.item(),
+            **tri_stats,
             "actor_loss": loss.item(),
             "actor_graph_captured": self.graph is not None
             and self.graph.graph is not None,
@@ -683,6 +705,10 @@ def parse_training_args(argv=None):
         "--actor-backend", choices=("eager", "compile", "cuda-graph")
     )
     parser.add_argument("--check-graph", action="store_true")
+    parser.add_argument("--tri-weight", type=float,
+                        help="Relative weight of paired terrain imagination, default 0 (off)")
+    parser.add_argument("--tri-pairs", type=int,
+                        help="Maximum replay starts for the two extra branches, default 32")
     parser.add_argument("--recovery-weight", type=float,
                         help="Actor-only discounted first-failure cost and survival gradient guard (default 0, off)")
     parser.add_argument("--margin-weight", type=float, help="P0 padded sole cost, zero disables")
@@ -731,6 +757,8 @@ def parse_training_args(argv=None):
     parser.add_argument("--unified-c", action="store_true", help="Gated PPO and validated imagination (default: formal)")
     parser.add_argument("--landing-backend", choices=("scene", "robot", "batched"),
                         help="Use full scene, cached G1 or batched device kinematics for flat landing checks")
+    parser.add_argument("--cold-pilot", action="store_true",
+                        help="Local TGI cold resume only, cap worlds at 512 and batches at 256")
     parser.add_argument("--c-profile", choices=("formal", "laptop"),
                         help="C training scale: formal (4096+) or laptop (default 64)")
     parser.add_argument("--vary-commands", action=argparse.BooleanOptionalAction, default=True)
@@ -805,7 +833,9 @@ def parse_training_args(argv=None):
                 parser.error("Cannot change --envs on resume. The checkpoint stores one state per world.")
             args.c_profile = profile
         overrides = set()
-        overrides.update(k for k in ("margin_weight", "touchdown_delay", "recovery_weight") if getattr(args, k) is not None)
+        if args.cold_pilot:
+            overrides.add("cold_pilot")
+        overrides.update(k for k in ("margin_weight", "touchdown_delay", "recovery_weight", "tri_weight", "tri_pairs") if getattr(args, k) is not None)
         if args.actor_compiler is not None:
             overrides.add("actor_compiler")
         saved_layout = restart["run"].get("box_layout") or restart["config"].get("box_layout", "v1")
@@ -832,6 +862,15 @@ def parse_training_args(argv=None):
                 setattr(args, key, restart["run"][key])
     args.actor_compiler = args.actor_compiler or "inductor"
     new_cold = args.tgi_cold and not args.resume
+    if args.tri_weight is None:
+        args.tri_weight = 0.
+    if args.tri_pairs is None:
+        args.tri_pairs = 32
+    if not 0 <= args.tri_weight < math.inf or args.tri_pairs < 1:
+        parser.error("TRI requires finite nonnegative weight and positive pair count")
+    if args.tri_weight and (not args.tgi_cold or args.freeze_imagined_depth
+                            or args.scan_source not in (None, "pstm")):
+        parser.error("TRI requires TGI cold and refreshed PSTM imagination")
     if args.recovery_weight is None:
         args.recovery_weight = 0.0
     if not 0 <= args.recovery_weight < math.inf:
@@ -858,6 +897,17 @@ def parse_training_args(argv=None):
         args.eval_seed = args.seed + 3
     if args.envs is None:
         args.envs = FORMAL_MIN_ENVS
+    if args.cold_pilot:
+        if not (args.resume and args.tgi_cold) or args.benchmark_only:
+            parser.error("--cold-pilot requires a TGI cold training restart")
+        from research_a.online.course_restart import cold_pilot_state
+        args.envs = min(args.envs, 512)
+        args.batch = min(args.batch, 256)
+        args.actor_batch = min(args.actor_batch, 256)
+        args.fpm_batch = min(args.fpm_batch, 512)
+        restart["restart"] = cold_pilot_state(
+            restart["restart"], args.envs, args.depth_cache_frames
+        )
     if args.sensor_noise and not args.tgi_cold:
         parser.error("Sensor noise requires TGI cold")
     if args.tgi_cold:
@@ -865,7 +915,7 @@ def parse_training_args(argv=None):
                 or args.recovery_starts or args.freeze_wm or args.fpm_weights
                 or args.start_sampling != "uniform" or (args.checkpoint and not args.resume)):
             parser.error("TGI cold uses a fresh single-frame Actor and imagination only")
-        if not args.benchmark_only and args.envs < FORMAL_MIN_ENVS:
+        if not (args.benchmark_only or args.cold_pilot) and args.envs < FORMAL_MIN_ENVS:
             parser.error("Formal TGI cold requires at least 4096 environments")
         if not 0 < args.physical_noise < math.inf:
             parser.error("Expected positive physical exploration noise")
@@ -1046,7 +1096,8 @@ def main():
     config["representation"] = args.representation
     config["rising_edge"] = args.rising_edge
     config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay,
-                  recovery_weight=args.recovery_weight)
+                  recovery_weight=args.recovery_weight, tri_weight=args.tri_weight,
+                  tri_pairs=args.tri_pairs)
     config["forward_stride"] = args.forward_stride or config.get("forward_stride", 1)
     config["correction_limit"] = args.correction_limit or config.get("correction_limit", 1.)
     config["terrain_adapter"] = args.terrain_adapter or checkpoint["config"].get("terrain_adapter", False)
@@ -1356,6 +1407,12 @@ def main():
         from research_a.online.recovery_starts import RecoveryStarts
         env.recovery_starts = RecoveryStarts(recovery["bank"], env, args.seed, recovery["used"])
     torch.cuda.synchronize()
+    tri = None
+    if args.tri_weight:
+        from research_a.online.tri import Recombination
+        tri = Recombination(env, geo, depth, config, min(args.tri_pairs, args.actor_batch))
+        run["tri_scene_sha256"] = tri.digest
+        (args.output / "config.json").write_text(json.dumps(run, indent=2) + "\n")
     initial_transitions = collector.replay.count * args.envs
     started = perf_counter()
     torch.cuda.reset_peak_memory_stats()
@@ -1382,6 +1439,7 @@ def main():
             overlapping = False
             staged_camera = pending is not None and args.scan_source == "pstm"
             prepared = None
+            pair = None
             if pending:
                 # No simulator work during first-time graph capture.
                 ready = args.actor_backend != "cuda-graph" or (
@@ -1453,6 +1511,8 @@ def main():
                     starts = sampler.sample(args.actor_batch, generator=start_rng, starts_only=True)
                     assign_imagination_command(starts, command_rng)
                     prepared = (starts, depth.branch(collector.replay, starts, pending_steps=step_count))
+                    if tri is not None:
+                        pair = tri.prepare(collector.replay, starts, prepared[1])
                 pending.start(step_count, actor_updates, overlapping)
             elif overlapping:
                 # Actor and FPM still have their pre-update weights. Keep simulation
@@ -1513,7 +1573,10 @@ def main():
                     if depth is not None
                     else None
                 )
-                row.update(policy.update(starts, horizon, branch), horizon=horizon)
+                if tri is not None and not staged_camera:
+                    pair = tri.prepare(collector.replay, starts, branch)
+                row.update(policy.update(starts, horizon, branch, tri=tri, pair=pair,
+                                         tri_weight=args.tri_weight), horizon=horizon)
                 actor_updates += 1
                 row["actor_updates"] = actor_updates
             if args.profile_phases:

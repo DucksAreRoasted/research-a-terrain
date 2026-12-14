@@ -181,3 +181,41 @@ def resume(checkpoint, collector, policy, trainer, wm_opts, generators):
     torch.set_rng_state(state["cpu"])
     torch.cuda.set_rng_state(state["cuda"], e.device)
     return state["wm_updates"], state["actor_updates"]
+
+
+def cold_pilot_state(state, size, cache_frames):
+    """Retain leading worlds so PSTM slot IDs and replay world IDs stay valid."""
+    n = len(state["warmstart"])
+    if not 0 < size <= n or state["version"] != 1:
+        raise ValueError("Invalid cold pilot size or restart version")
+    if "recovery_starts" in state or "landing_exploration" in state:
+        raise ValueError("Unsupported extra per-world pilot state")
+
+    def prefix(v, axis=0):
+        if v.shape[axis] != n:
+            raise ValueError("Inconsistent restart world dimension")
+        return v.narrow(axis, 0, size)
+
+    out = state.copy()
+    for key in ("env", "cold", "collector"):
+        out[key] = {k: prefix(v) for k, v in state[key].items()}
+    out["draw"] = [prefix(v) for v in state["draw"]]
+    out["warmstart"] = prefix(state["warmstart"])
+    replay = state["replay"]
+    out["replay"] = {**replay, "data": {k: prefix(v, 1) for k, v in replay["data"].items()}}
+    labels = state["labels"]
+    if labels is not None:
+        keep = labels["envs"] < size
+        out["labels"] = {k: v[keep] for k, v in labels.items()}
+    camera = state["camera"]
+    if "rows" in camera:
+        keep = camera["rows"] < size
+        archive = {k: v[keep] for k, v in camera["archive"].items()}
+        rows = camera["rows"][keep]
+        if not torch.equal(archive["slot_at"].long() // cache_frames, rows):
+            raise ValueError("Camera slots disagree with pilot world IDs")
+        out["camera"] = {
+            **camera, "sequence": prefix(camera["sequence"]),
+            "rows": rows, "cols": camera["cols"][keep], "archive": archive,
+        }
+    return out
