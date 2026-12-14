@@ -59,15 +59,15 @@ def run(path, out):
         torch.manual_seed(seed)
         n = 6 * TRIALS
         src = prefix(cp, actor, templates, n, seed)
-        meta = dict(
-            seed=seed,
-            templates=templates,
-            trials=TRIALS,
-            eligible=src["keep"].tolist(),
-            clearance=src["clearance"].tolist(),
-            sha256=SHA,
-            fork=FORK,
-        )
+        meta = {
+            "seed": seed,
+            "templates": templates,
+            "trials": TRIALS,
+            "eligible": src["keep"].tolist(),
+            "clearance": src["clearance"].tolist(),
+            "sha256": SHA,
+            "fork": FORK,
+        }
         (out / f"{split}.json").write_text(json.dumps(meta, indent=2) + "\n")
         print(split, sum(meta["eligible"]), flush=True)
         src = pad(src)
