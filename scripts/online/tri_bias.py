@@ -66,6 +66,18 @@ def measure(folder, meta, case, z, cfg, wm):
     np.testing.assert_allclose(closed["feet"], z["wm_feet"], atol=2e-5)
     np.testing.assert_array_equal(closed["failed"], z["wm_failed"])
     forced = run(z["target"][sl])
+    out = compare(z, closed, forced, n, t)
+    out["first"] = z["first"][:n] // 10 - t
+    return [
+        dict(batch=folder.name, case=case, trial=i, **{k: v[i] for k, v in out.items()})
+        for i in range(n)
+    ]
+
+
+def compare(z, closed, forced, n, t=0, groups=None):
+    """Score a fixed winner and reranking controls on paired 32-step traces."""
+    m = len(PULSES) * n
+    sl = np.s_[t : t + 32, :m]
     real = z["reward"][sl]
     done = z["failed"][sl]
     assert not z["failed"][:t, :m].any()
@@ -84,7 +96,12 @@ def measure(folder, meta, case, z, cfg, wm):
 
     # Random reassignment of chosen actions within a layout, in expectation.
     err = W - R
-    matched = (err - err[0]).mean(1)[win]
+    if groups is None:
+        groups = np.zeros(n, dtype=int)
+    matched = np.empty(n)
+    for group in np.unique(groups):
+        keep = groups == group
+        matched[keep] = (err[:, keep] - err[0, keep]).mean(1)[win[keep]]
     out = {
         "choice": win,
         "model": pick(W),
@@ -96,7 +113,6 @@ def measure(folder, meta, case, z, cfg, wm):
         "winner_error": err[win, ix],
         "oracle": R[:-1].max(0) - R[0],
         "sham": R[-1] - R[0],
-        "first": z["first"][:n] // 10 - t,
         "ends": (
             done[:, col]
             | done[:, :n]
@@ -180,10 +196,7 @@ def measure(folder, meta, case, z, cfg, wm):
         np.testing.assert_allclose(
             sum(out["wm_" + k] - out["sim_" + k] for k in parts), out["bias"], atol=2e-6
         )
-    return [
-        dict(batch=folder.name, case=case, trial=i, **{k: v[i] for k, v in out.items()})
-        for i in ix
-    ]
+    return out
 
 
 @torch.no_grad()
