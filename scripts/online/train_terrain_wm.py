@@ -329,9 +329,8 @@ class CourseActorGraph:
         else:
             self.graph.replay()
             outputs = self.outputs
-        loss, features, labels, event_rate, exposures = outputs
-        depth.sensor.imagined_exposures += int(exposures)
-        return loss, features, labels, event_rate
+        depth.sensor.imagined_exposures += int(outputs[-1])
+        return outputs[:-1]
 
 
 class BFloatMLP(nn.Sequential):
