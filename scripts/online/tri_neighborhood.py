@@ -171,6 +171,7 @@ def simulate(
     prediction_only=False,
     observer=None,
     followup=None,
+    predictor=forecast,
 ):
     n = len(src["keep"])
     m = n * len(PULSES)
@@ -194,7 +195,7 @@ def simulate(
     if edit == "center":
         torch.testing.assert_close(scan, expand(src["scan"]), atol=2e-6, rtol=0)
     pulse = offsets(e.joints, n, e.device)
-    pred = forecast(sensor, e, geo, actor, wm, hist, scan, pulse)
+    pred = predictor(sensor, e, geo, actor, wm, hist, scan, pulse)
     start_scan = scan[:n].clone()
     if edit == "center":
         torch.testing.assert_close(
