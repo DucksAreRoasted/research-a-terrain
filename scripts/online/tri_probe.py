@@ -114,13 +114,16 @@ def act(actor, history, mask, cmd, scan):
     return actor.transform(actor.mean(history, mask, cmd, scan)).clamp(-10, 10)
 
 
-def forecast(sensor, e, geo, actor, wm, history, scan, impulse, *, observe=None):
+def forecast(
+    sensor, e, geo, actor, wm, history, scan, impulse, *, observe=None, lanes=None
+):
     """Branch before a pulse. Reuse only past camera slots. Finish before live sensor writes."""
     m = impulse.shape[1]
-    rows = sensor.rows[:m]
+    ix = slice(None, m) if lanes is None else lanes
+    rows = sensor.rows[ix]
     refs = (
         rows[:, None] * sensor.capacity
-        + (sensor.sequence[:m, None] - sensor.lag) % sensor.capacity
+        + (sensor.sequence[ix, None] - sensor.lag) % sensor.capacity
     )
     stamps = sensor.slot_ticks[refs]
     slots = len(impulse) // EXPOSURE_STEPS + 1
@@ -130,11 +133,11 @@ def forecast(sensor, e, geo, actor, wm, history, scan, impulse, *, observe=None)
         torch.arange(m * slots, dtype=torch.int32, device=e.device).reshape(m, slots)
         + sensor.live_slots
     )
-    steps = e.steps[:m].clone()
+    steps = e.steps[ix].clone()
     depth = GpuImaginedDepth(sensor, refs.int(), stamps, steps, steps, None, scratch)
-    st = unpack(e.state()[:m])
-    prev = e.joints.from_controls(e.ctrl[:m])
-    history = history[:m].clone()
+    st = unpack(e.state()[ix])
+    prev = e.joints.from_controls(e.ctrl[ix])
+    history = history[ix].clone()
     mask = torch.ones(history.shape[:2], device=e.device, dtype=torch.bool)
     result = []
     for j in range(len(impulse)):
@@ -143,7 +146,10 @@ def forecast(sensor, e, geo, actor, wm, history, scan, impulse, *, observe=None)
         if j == 0:
             # Different GEMM batch sizes can differ by a float32 rounding unit.
             torch.testing.assert_close(
-                features, scan[:m], rtol=0, atol=torch.finfo(torch.float32).eps
+                features,
+                scan[ix],
+                rtol=0,
+                atol=2e-6 if lanes is not None else torch.finfo(torch.float32).eps,
             )
         u = (act(actor, history, mask, cmd, features) + impulse[j]).clamp(-10, 10)
         target = e.joints.targets(u)
