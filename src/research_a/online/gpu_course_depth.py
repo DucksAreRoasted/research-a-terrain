@@ -48,11 +48,18 @@ class GpuCourseDepth:
         refresh_imagination=True,
         representation="H",
         center_policy=None,
+        goal_policy=None,
     ):
         # Optional stateless callback(state, command, predicted, nominal) ->
         # (actor coordinates, query centers), both [batch, 2, 2] in root-frame meters.
         if center_policy is not None and query_layout != "tgi":
             raise ValueError("Independent centers require TGI windows")
+        if goal_policy is not None and (
+            query_layout != "tgi" or fpm_online or fpm_weights is not None
+            or center_policy is not None or truth_map is not None
+        ):
+            raise ValueError("Goal windows require PSTM without an FPM or center override")
+        self.goal_policy = goal_policy
         self.center_policy = center_policy
         if query_block < 1:
             raise ValueError("Expected a positive predictor block size")
@@ -108,7 +115,7 @@ class GpuCourseDepth:
         )
         self.predictor = None
         self.fpm_online = fpm_online
-        if query_layout in ("fpm", "tgi"):
+        if goal_policy is None and query_layout in ("fpm", "tgi"):
             self.predictor = (
                 FootholdPredictor(online=fpm_online)
                 .to(device)
@@ -121,8 +128,9 @@ class GpuCourseDepth:
             self.nominal = self.grid.new_tensor([[0, 0.11], [0, -0.11]])
             self.fpm_active = torch.tensor(not fpm_online, device=self.device)
         if self.tgi:
-            if not fpm_online:
+            if not fpm_online and goal_policy is None:
                 raise ValueError("TGI scans require a root-frame online FPM")
+            self.command = command
             self.nominal = self.grid.new_tensor([[0, 0.1], [0, -0.1]])
             axis = torch.arange(-3, 4, device=device)
             self.patch = torch.stack(
@@ -170,6 +178,12 @@ class GpuCourseDepth:
         positions, rotations = state[:2]
         grid = self.grid
         yaw = heading(rotations)[:, :2, :2]
+        if self.goal_policy is not None:
+            cmd = self.command(state) if command is None else command
+            centers = self.goal_policy(state, cmd, self.surfaces, refs)
+            if centers.shape != (len(positions), 2, 2):
+                raise ValueError("Expected two root-frame XY goals")
+            return self._windows(state, refs, centers, centers, per_row, details, ages)
         if self.predictor is not None:
             cmd = self.command(state) if command is None else command
             inputs = foothold_input(state, cmd)
@@ -205,69 +219,7 @@ class GpuCourseDepth:
                 centers = torch.where(self.fpm_active, actor_centers, self.nominal)
                 sample = (centers if self.center_policy is None else
                           torch.where(self.fpm_active, query_centers, self.nominal))
-                waist = expmap(state[2][:, 12:15, None] * self.waist_axes)
-                yaw_link = rotations @ waist[:, 0]
-                torso = positions + mv(yaw_link, self.waist_offset)
-                torso_r = yaw_link @ waist[:, 1] @ waist[:, 2]
-                foot = positions[:, None] + sample @ rotations[:, :, :2].mT
-                sensor_xy = ((foot - torso[:, None]) @ torso_r)[..., :2]
-                cells = ((sensor_xy + self.half_scan) / 0.05).round()[
-                    :, :, None
-                ] + self.patch
-                grid_xy = (
-                    cells.clamp(min=0).minimum(self.scan_limit) * 0.05 - self.half_scan
-                )
-                xy = (
-                    torso[:, None, :2]
-                    + grid_xy.flatten(1, 2) @ heading(torso_r)[:, :2, :2].mT
-                )
-                # The raster lookup is discrete. Only the explicit relative
-                # height and/or center coordinates carry policy derivatives.
-                xy = xy.detach()
-                if self.truth_map is not None:
-                    z = (self.truth_map.nearest_height(xy) if hasattr(self.truth_map, "nearest_height")
-                         else self.truth_map.sample(xy)[1])
-                    source = None
-                else:
-                    z, source = self.surfaces.read(refs, xy)
-                z = z.detach()
-                torso_z = torso[:, 2:3]
-                if self.scan_grad not in ("height", "both"):
-                    torso_z = torso_z.detach()
-                raw = (torso_z - z - 0.5).nan_to_num(nan=1.0)
-                # Explicitly exclude both clipping boundaries from the Jacobian.
-                heights = torch.where(raw.abs() < 1, raw, raw.detach()).reshape(
-                    -1, 2, 49
-                )
-                scan = torch.cat((centers, heights), -1).clamp(-1, 1)
-                if self.mark_unknown:
-                    scan = torch.cat(
-                        (
-                            scan[..., :2],
-                            scan[..., 2:].masked_fill(
-                                ~z.isfinite().reshape(-1, 2, 49), 2.0
-                            ),
-                        ),
-                        -1,
-                    )
-                if self.representation != "H":
-                    valid = z.isfinite()
-                    scan = torch.cat((scan, valid.view(-1, 2, 49).float()), -1)
-                    if self.representation == "HVA":
-                        if source is None:
-                            age = torch.zeros_like(z)
-                        else:
-                            if ages is None:
-                                raise ValueError("HVA requires the exposure clock")
-                            age = ages.gather(1, source.long().clamp_min(0)).float() / (DEPTH_AGE + 1)
-                            age = age.masked_fill(~valid, 0.)
-                        scan = torch.cat((scan, age.view(-1, 2, 49)), -1)
-                if details is not None:
-                    details.update(
-                        cells=cells, centers=centers, query_centers=sample, xy=xy, z=z, source=source
-                    )
-                counts = z.isfinite().sum(1)
-                return scan.flatten(1), counts if per_row else counts.sum()
+                return self._windows(state, refs, centers, sample, per_row, details, ages)
             if self.fpm_online:
                 # Project root-frame (x, y, 0) into the horizontal query frame.
                 centers = (centers @ rotations[:, :2, :2].mT) @ yaw
@@ -287,6 +239,72 @@ class GpuCourseDepth:
             ((10 * (measured - mean)).masked_fill(~valid, 0), valid.float() - 1), dim=1
         )
         return features, size[:, 0] if per_row else size.sum()
+
+    def _windows(self, state, refs, centers, sample, per_row, details, ages):
+        positions, rotations = state[:2]
+        waist = expmap(state[2][:, 12:15, None] * self.waist_axes)
+        yaw_link = rotations @ waist[:, 0]
+        torso = positions + mv(yaw_link, self.waist_offset)
+        torso_r = yaw_link @ waist[:, 1] @ waist[:, 2]
+        foot = positions[:, None] + sample @ rotations[:, :, :2].mT
+        sensor_xy = ((foot - torso[:, None]) @ torso_r)[..., :2]
+        cells = ((sensor_xy + self.half_scan) / 0.05).round()[
+            :, :, None
+        ] + self.patch
+        grid_xy = (
+            cells.clamp(min=0).minimum(self.scan_limit) * 0.05 - self.half_scan
+        )
+        xy = (
+            torso[:, None, :2]
+            + grid_xy.flatten(1, 2) @ heading(torso_r)[:, :2, :2].mT
+        )
+        # The raster lookup is discrete. Only the explicit relative
+        # height and/or center coordinates carry policy derivatives.
+        xy = xy.detach()
+        if self.truth_map is not None:
+            z = (self.truth_map.nearest_height(xy) if hasattr(self.truth_map, "nearest_height")
+                 else self.truth_map.sample(xy)[1])
+            source = None
+        else:
+            z, source = self.surfaces.read(refs, xy)
+        z = z.detach()
+        torso_z = torso[:, 2:3]
+        if self.scan_grad not in ("height", "both"):
+            torso_z = torso_z.detach()
+        raw = (torso_z - z - 0.5).nan_to_num(nan=1.0)
+        # Explicitly exclude both clipping boundaries from the Jacobian.
+        heights = torch.where(raw.abs() < 1, raw, raw.detach()).reshape(
+            -1, 2, 49
+        )
+        scan = torch.cat((centers, heights), -1).clamp(-1, 1)
+        if self.mark_unknown:
+            scan = torch.cat(
+                (
+                    scan[..., :2],
+                    scan[..., 2:].masked_fill(
+                        ~z.isfinite().reshape(-1, 2, 49), 2.0
+                    ),
+                ),
+                -1,
+            )
+        if self.representation != "H":
+            valid = z.isfinite()
+            scan = torch.cat((scan, valid.view(-1, 2, 49).float()), -1)
+            if self.representation == "HVA":
+                if source is None:
+                    age = torch.zeros_like(z)
+                else:
+                    if ages is None:
+                        raise ValueError("HVA requires the exposure clock")
+                    age = ages.gather(1, source.long().clamp_min(0)).float() / (DEPTH_AGE + 1)
+                    age = age.masked_fill(~valid, 0.)
+                scan = torch.cat((scan, age.view(-1, 2, 49)), -1)
+        if details is not None:
+            details.update(
+                cells=cells, centers=centers, query_centers=sample, xy=xy, z=z, source=source
+            )
+        counts = z.isfinite().sum(1)
+        return scan.flatten(1), counts if per_row else counts.sum()
 
     def query(
         self,

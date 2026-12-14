@@ -1,0 +1,439 @@
+{
+  "records": [
+    {
+      "kind": "random_rough",
+      "trial": 0,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.651390552520752,
+      "corrections": 0
+    },
+    {
+      "kind": "stairs",
+      "trial": 0,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 2.4810714721679688,
+      "corrections": 0
+    },
+    {
+      "kind": "gaps",
+      "trial": 0,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.653018474578857,
+      "corrections": 0
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 0,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 2.3901185989379883,
+      "corrections": 0
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 0,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 5.117443084716797,
+      "corrections": 0
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 0,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.651653289794922,
+      "corrections": 0
+    },
+    {
+      "kind": "random_rough",
+      "trial": 1,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.651925563812256,
+      "corrections": 0
+    },
+    {
+      "kind": "stairs",
+      "trial": 1,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 7.2825846672058105,
+      "corrections": 0
+    },
+    {
+      "kind": "gaps",
+      "trial": 1,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 3.996954917907715,
+      "corrections": 0
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 1,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 2.38303279876709,
+      "corrections": 0
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 1,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 6.226396560668945,
+      "corrections": 0
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 1,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 4.593740463256836,
+      "corrections": 0
+    },
+    {
+      "kind": "random_rough",
+      "trial": 2,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.65634822845459,
+      "corrections": 0
+    },
+    {
+      "kind": "stairs",
+      "trial": 2,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 3.337761402130127,
+      "corrections": 0
+    },
+    {
+      "kind": "gaps",
+      "trial": 2,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 3.939173936843872,
+      "corrections": 0
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 2,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 2.4445066452026367,
+      "corrections": 0
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 2,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 5.1529693603515625,
+      "corrections": 0
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 2,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.6548004150390625,
+      "corrections": 0
+    },
+    {
+      "kind": "random_rough",
+      "trial": 3,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.652979373931885,
+      "corrections": 0
+    },
+    {
+      "kind": "stairs",
+      "trial": 3,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 6.223996639251709,
+      "corrections": 0
+    },
+    {
+      "kind": "gaps",
+      "trial": 3,
+      "control": false,
+      "passed": true,
+      "fell": false,
+      "far": 7.654648303985596,
+      "corrections": 0
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 3,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 2.382073402404785,
+      "corrections": 0
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 3,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 4.490298271179199,
+      "corrections": 0
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 3,
+      "control": false,
+      "passed": false,
+      "fell": true,
+      "far": 3.9708471298217773,
+      "corrections": 0
+    },
+    {
+      "kind": "random_rough",
+      "trial": 0,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.652319431304932,
+      "corrections": 1
+    },
+    {
+      "kind": "stairs",
+      "trial": 0,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 2.970838785171509,
+      "corrections": 11
+    },
+    {
+      "kind": "gaps",
+      "trial": 0,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 3.2507643699645996,
+      "corrections": 2
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 0,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 2.292820930480957,
+      "corrections": 2
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 0,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 4.3692779541015625,
+      "corrections": 5
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 0,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.65202522277832,
+      "corrections": 2
+    },
+    {
+      "kind": "random_rough",
+      "trial": 1,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.650179386138916,
+      "corrections": 0
+    },
+    {
+      "kind": "stairs",
+      "trial": 1,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.652130126953125,
+      "corrections": 17
+    },
+    {
+      "kind": "gaps",
+      "trial": 1,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 3.84928297996521,
+      "corrections": 5
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 1,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 2.3505544662475586,
+      "corrections": 2
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 1,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 3.6800174713134766,
+      "corrections": 4
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 1,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.657342910766602,
+      "corrections": 1
+    },
+    {
+      "kind": "random_rough",
+      "trial": 2,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.657895565032959,
+      "corrections": 1
+    },
+    {
+      "kind": "stairs",
+      "trial": 2,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 3.142767906188965,
+      "corrections": 9
+    },
+    {
+      "kind": "gaps",
+      "trial": 2,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 6.686764717102051,
+      "corrections": 8
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 2,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 2.410125732421875,
+      "corrections": 1
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 2,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.65339469909668,
+      "corrections": 9
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 2,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.653181076049805,
+      "corrections": 2
+    },
+    {
+      "kind": "random_rough",
+      "trial": 3,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.6503424644470215,
+      "corrections": 0
+    },
+    {
+      "kind": "stairs",
+      "trial": 3,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 3.136589765548706,
+      "corrections": 5
+    },
+    {
+      "kind": "gaps",
+      "trial": 3,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 3.951702833175659,
+      "corrections": 6
+    },
+    {
+      "kind": "stepping_stones",
+      "trial": 3,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 2.422797203063965,
+      "corrections": 1
+    },
+    {
+      "kind": "random_boxes",
+      "trial": 3,
+      "control": true,
+      "passed": true,
+      "fell": false,
+      "far": 7.650989532470703,
+      "corrections": 12
+    },
+    {
+      "kind": "slopes_ridges",
+      "trial": 3,
+      "control": true,
+      "passed": false,
+      "fell": true,
+      "far": 3.965907096862793,
+      "corrections": 0
+    }
+  ],
+  "seed": 111,
+  "row": 9,
+  "source": "097382c7bf5fdef009908c77f8ad6ce94a6b9092820de482509a1e398effe488"
+}
