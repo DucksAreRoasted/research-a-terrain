@@ -283,7 +283,7 @@ class CourseActorGraph:
         if getattr(depth, "rows", None) is not None:
             self.prefix["rows"] = torch.empty_like(depth.rows)
 
-    def run(self, policy, batch, depth):
+    def run(self, policy, batch, depth, *, edited_rollout=None):
         if depth.generation != depth.sensor.generation:
             raise RuntimeError("Expired depth branch before graph replay")
         for key, target in self.batch.items():
@@ -298,6 +298,8 @@ class CourseActorGraph:
 
         def rollout():
             fixed = FixedImaginedDepth(depth.sensor, *self.prefix.values())
+            if edited_rollout is not None:
+                return (*edited_rollout(self.batch, fixed), fixed.exposures)
             result = policy.loss(self.batch, self.horizon, fixed)
             result[0].backward()
             return (*result, fixed.exposures)
@@ -373,6 +375,50 @@ class Imagination:
             else imagined_step
         )
         self.graph = None
+        self.tri_graph = None
+
+    def edited_gradients(self, tri, pair, horizon):
+        # Keep the original backward's grad buffers intact until the one joint update.
+        params = [p for p in self.actor.parameters() if p.requires_grad]
+
+        def rollout(batch, depth):
+            trace = []
+            loss = imagined_loss(
+                self.actor, self.critic, self.wm, tri.geo, self.joints,
+                self.mirror, batch, horizon, depth, tri_trace=trace,
+            )[0]
+            grads = torch.autograd.grad(loss, params, allow_unused=True)
+            return loss.detach(), grads, trace
+
+        # Do not pad short batches: duplicate examples would bias normalization.
+        if self.graph is None or len(pair.indices) != tri.limit:
+            return (*rollout(pair.batch, pair.depth), False)
+        if self.tri_graph is None or self.tri_graph.horizon != horizon:
+            self.tri_graph = CourseActorGraph(pair.batch, pair.depth, horizon, self.joints.default.device)
+            self.tri_graph.stream = self.graph.stream
+            self.tri_graph.checked = False
+        graph = self.tri_graph
+        check = graph.graph is not None and not graph.checked
+        if check:
+            rng = torch.cuda.get_rng_state()
+        loss, grads, trace = graph.run(self, pair.batch, pair.depth, edited_rollout=rollout)
+        if check:
+            # Verify a fresh prefix after capture, including random draws and backward.
+            # The caller restores the original actor RNG on exit.
+            torch.cuda.set_rng_state(rng)
+            ref, expected, _ = rollout(pair.batch, pair.depth)
+            torch.testing.assert_close(loss, ref, atol=1e-4, rtol=1e-4)
+            if [g is None for g in grads] != [g is None for g in expected]:
+                raise RuntimeError("TRI graph changed actor parameter usage")
+            actual = torch.cat([g.flatten() for g in grads if g is not None])
+            target = torch.cat([g.flatten() for g in expected if g is not None])
+            error = (actual - target).norm() / target.norm().clamp_min(1e-8)
+            print(json.dumps(dict(tri_graph_loss=loss.item(), tri_eager_loss=ref.item(),
+                                  tri_relative_gradient_error=error.item())), flush=True)
+            if not error < .001:
+                raise RuntimeError("TRI graph gradient differs from eager reference")
+            graph.checked = True
+        return loss, grads, trace, graph.graph is not None
 
     def loss(self, batch, horizon, depth):
         return imagined_loss(
@@ -448,14 +494,11 @@ class Imagination:
                 from research_a.online.tri import actor_stream, mix_gradients, paired_metrics
                 stream = self.graph.stream if self.graph is not None else None
                 with actor_stream(stream), torch.random.fork_rng(devices=[torch.cuda.current_device()]):
-                    trace = []
-                    edited, _, _, _ = imagined_loss(
-                        self.actor, self.critic, self.wm, tri.geo, self.joints,
-                        self.mirror, pair.batch, horizon, pair.depth, tri_trace=trace,
-                    )
+                    edited, gradients, trace, captured = self.edited_gradients(tri, pair, horizon)
                     loss, tri_stats = mix_gradients(
-                        self.actor, loss, edited, tri_weight, len(pair.indices)
+                        self.actor, loss, edited, tri_weight, len(pair.indices), gradients=gradients,
                     )
+                    tri_stats["tri_graph_captured"] = captured
                     tri_stats.update(paired_metrics(trace))
         actor_grad = nn.utils.clip_grad_norm_(
             self.actor.parameters(), 1.0, error_if_nonfinite=True

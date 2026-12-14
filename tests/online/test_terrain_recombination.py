@@ -70,7 +70,8 @@ def test_clearance_rejects_stance_history_and_standing():
     ]
 
 
-def test_actor_gradient_matches_one_joint_backward_and_keeps_graph_storage():
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_actor_gradient_matches_one_joint_backward_and_keeps_graph_storage(precomputed):
     actor = torch.nn.Linear(2, 1)
     x = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     real = actor(x).mean()
@@ -80,7 +81,8 @@ def test_actor_gradient_matches_one_joint_backward_and_keeps_graph_storage():
     )
     real.backward()
     addresses = [p.grad.data_ptr() for p in actor.parameters()]
-    total, stats = mix_gradients(actor, real, edit, 0.25, 1)
+    grads = torch.autograd.grad(edit, tuple(actor.parameters())) if precomputed else None
+    total, stats = mix_gradients(actor, real, edit, 0.25, 1, gradients=grads)
     assert stats["tri_pairs"] == 1 and stats["tri_gradient_change"] > 0
     torch.testing.assert_close(total, (real + 0.25 * edit) / 1.25)
     for p, grad, addr in zip(actor.parameters(), expected, addresses, strict=True):

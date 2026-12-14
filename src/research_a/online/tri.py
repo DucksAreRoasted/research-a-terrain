@@ -235,12 +235,13 @@ class Recombination:
         return Pair(data, depth, pick)
 
 
-def mix_gradients(actor, original, edited, weight, pairs):
+def mix_gradients(actor, original, edited, weight, pairs, *, gradients=None):
     """Preserve captured gradient addresses and leave original critic targets alone."""
     if not 0 < weight < math.inf or pairs < 1 or not torch.isfinite(edited):
         raise ValueError("Invalid TRI update")
     params = [p for p in actor.parameters() if p.requires_grad]
-    gradients = torch.autograd.grad(edited, params, allow_unused=True)
+    if gradients is None:
+        gradients = torch.autograd.grad(edited, params, allow_unused=True)
     norms = []
     changes = []
     for p, grad in zip(params, gradients, strict=True):
