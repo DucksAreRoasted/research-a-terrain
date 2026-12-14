@@ -45,6 +45,11 @@ def environment(cp, row, count, seed, imagine=False):
         stage_specs("D", "validation", [row], box_layout="v2"),
         pit_floor=cfg["pit_floor"],
     )
+    return course_environment(cp, atlas, count, seed, imagine)
+
+
+def course_environment(cp, atlas, count, seed, imagine):
+    cfg = cp["config"]
     e = TerrainG1(count, cfg, atlas, max_steps=1050, seed=seed)
     geo = CourseGeometry(e.model, e.device, e.surface)
     if imagine:
