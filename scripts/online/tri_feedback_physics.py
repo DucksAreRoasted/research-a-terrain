@@ -15,7 +15,7 @@ from scripts.online.tri_probe import act, offsets
 
 
 @torch.no_grad()
-def replay(cp, actor, root, out, level):
+def replay(cp, actor, root, out, level, *, first=None):
     with np.load(root / "branches" / f"row{level}_150.npz") as f:
         z = dict(f)
     n = len(z["keep"])
@@ -43,11 +43,14 @@ def replay(cp, actor, root, out, level):
         1,
     )
     mask = torch.ones((m, HISTORY), device=e.device, dtype=torch.bool)
+    info = {} if first is not None else None
     for j in range(-70, 1, 5):
         e.steps.fill_(75 + j)
-        scan = sensor.observe(grab("state", j), e.steps, e.episode, 75 + j)
+        scan = sensor.observe(
+            grab("state", j), e.steps, e.episode, 75 + j, details=info
+        )
     torch.testing.assert_close(scan, grab("scan"), atol=2e-6, rtol=0)
-    pulse = offsets(e.joints, n, e.device)
+    pulse = offsets(e.joints, n, e.device) if first is None else None
     rows = []
     for j in range(32):
         raw = e.state()
@@ -56,9 +59,18 @@ def replay(cp, actor, root, out, level):
             hist = torch.cat(
                 [hist[:, 1:], proprioception(raw, e.joints.default, before)[:, None]], 1
             )
-            scan = sensor.observe(raw, e.steps, e.episode, 75 + j)
+            scan = sensor.observe(raw, e.steps, e.episode, 75 + j, details=info)
         cmd = geo.command(unpack(raw))
-        u = (act(actor, hist, mask, cmd, scan) + pulse[j]).clamp(-10, 10)
+        u = act(actor, hist, mask, cmd, scan)
+        if first is None:
+            u = (u + pulse[j]).clamp(-10, 10)
+        elif j == 0:
+            desired = torch.as_tensor(first, device=e.device)
+            torch.testing.assert_close(
+                e.joints.targets(u)[:n], desired[:n], atol=2e-6, rtol=0
+            )
+            u = (desired - e.joints.default) * 4
+
         nxt, target, failed, _ = e.step(u)
         state = unpack(nxt)
         contact = e.foot_forces[:, -1].norm(dim=-1) > 1
@@ -78,9 +90,18 @@ def replay(cp, actor, root, out, level):
                 "contact": contact,
             }
         )
+        if first is not None:
+            cells = info["cells"].reshape(6, n, -1)
+            rows[-1]["cell"] = (cells != cells[:1]).any(-1).flatten()
     data = {k: torch.stack([r[k] for r in rows]).cpu().numpy() for k in rows[0]}
     if not all(np.isfinite(v).all() for v in data.values()):
         raise ValueError("Nonfinite physical branch")
+    if first is not None:
+        np.testing.assert_allclose(data["target"][0], first, atol=2e-7, rtol=0)
+        return {
+            k: data[k]
+            for k in ("target", "cell", "feet", "reward", "failed", "contact")
+        }
     keep = np.tile(z["keep"], 6)
     for key in ("target", "feet", "reward", "contact", "failed"):
         err = np.abs(data[key][:, keep].astype(float) - z[key][:, keep])
