@@ -21,6 +21,7 @@ def collect(cp, wm, root, out, split, cm, repeat):
     meta = json.loads((folder / "protocol.json").read_text())
     if meta["sha256"] != SHA or meta["fork"] != FORK or meta["split"] != split:
         raise ValueError("Wrong source protocol")
+    templates = meta.get("templates", split)
     with np.load(folder / "prefix.npz") as f:
         n = len(f["keep"])
         if not f["keep"].all() or f["clearance"].min() <= 0.01:
@@ -31,8 +32,10 @@ def collect(cp, wm, root, out, split, cm, repeat):
             for a in [f["photos"][-1], f["prev"], f["warm"]]
         )
     edit = (cm / 100, 0, 0, 0)
-    e, geo, _ = course_environment(cp, scene(split, edit), 6 * n, meta["seed"], True)
-    validate(e, geo, parameters(split, edit))
+    e, geo, _ = course_environment(
+        cp, scene(templates, edit), 6 * n, meta["seed"], True
+    )
+    validate(e, geo, parameters(templates, edit))
     e.qpos.copy_(start[:, :36])
     e.qvel.copy_(start[:, 36:])
     e.ctrl.copy_(e.joints.controls(prev))

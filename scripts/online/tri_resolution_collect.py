@@ -61,6 +61,7 @@ def collect(cp, wm, source, ref, out, split, *, variants=None):
     folder = source / split
     meta = json.loads((folder / "protocol.json").read_text())
     assert meta["sha256"] == SHA
+    templates = meta.get("templates", split)
     with np.load(folder / "prefix.npz") as f:
         n = len(f["keep"])
         assert f["keep"].all()
@@ -73,9 +74,9 @@ def collect(cp, wm, source, ref, out, split, *, variants=None):
         labels = torch.zeros_like(torch.as_tensor(f["wm_contact"], device="cuda"))
     for cm in [0, -2, 2, -1, 1]:
         edit = (cm / 100, 0, 0, 0)
-        atlas = scene(split, edit)
+        atlas = scene(templates, edit)
         e, geo, _ = course_environment(cp, atlas, 6 * n, meta["seed"], True)
-        validate(e, geo, parameters(split, edit))
+        validate(e, geo, parameters(templates, edit))
         coarse = geo.wm_map
         if cm == 0:
             center = coarse
