@@ -52,7 +52,7 @@ def capture(cp, actor, seed):
     return {k: torch.stack([z[k] for z in logs]) for k in logs[0]}
 
 
-def collect(cp, actor, wm, src, out, tick, seed):
+def collect(cp, actor, wm, src, out, tick, seed, *, full=False):
     count = 6
     n = 8 * len(PAIRS)
     m = count * n
@@ -89,6 +89,8 @@ def collect(cp, actor, wm, src, out, tick, seed):
     live = torch.ones(m, device=e.device, dtype=torch.bool)
     logs = []
     rewards = []
+    extras = {}
+    progress = []
     for j in range(1050 - tick):
         if j:
             raw = e.state()
@@ -107,12 +109,17 @@ def collect(cp, actor, wm, src, out, tick, seed):
         if j == 0:
             torch.testing.assert_close(target, pred["wm_target"][0], atol=2e-5, rtol=0)
 
-        if j < 32:
+        if full:
+            progress.append(nxt[:, 0] - e.origins[:, 0])
+            if j == 31:
+                extras["terminal_state"] = nxt.cpu().numpy()
+                extras["terminal_action"] = target.cpu().numpy()
+        if full or j < 32:
             contact = e.foot_forces[:, -1].norm(dim=-1) > 1
             reward, _ = e.feedback_reward.score(
                 unpack(nxt), cmd, contact.float(), target, prev, e.foot_forces.mean(1)
             )
-            rewards.append(reward)
+            rewards.append(torch.where(live, reward, 0.0) if full else reward)
         logs.append(
             (live.clone(), e.passed.clone(), failed.clone(), observer.force.clone())
         )
@@ -122,7 +129,7 @@ def collect(cp, actor, wm, src, out, tick, seed):
         if not live.any():
             break
     valid, passed, failed, force = [torch.stack(x).cpu().numpy() for x in zip(*logs)]
-    assert len(rewards) == 32 and np.isfinite(force).all()
+    assert len(rewards) == (len(valid) if full else 32) and np.isfinite(force).all()
     from scripts.online.tri_stone_shift_report import onset
 
     steady = onset(force, valid, 35, 20)
@@ -130,6 +137,10 @@ def collect(cp, actor, wm, src, out, tick, seed):
     short = onset(force[:32], valid[:32], 35, 20)
     top = np.array([[p.top for p in parts[2:152]] for parts, _ in e.atlas.tiles])
     data = {k: v.cpu().numpy() for k, v in pred.items()}
+    if full:
+        extras["x"] = torch.stack(progress).cpu().numpy()
+        extras["loaded"] = (force >= 35).any((3, 4)).sum(2).astype(np.uint8)
+        data.update(extras)
     data.update(
         reward=torch.stack(rewards).cpu().numpy(),
         valid=valid,
@@ -149,14 +160,14 @@ def collect(cp, actor, wm, src, out, tick, seed):
 
 
 @torch.no_grad()
-def run(path, out, seed):
+def run(path, out, seed, full=False):
     cp, actor = load(path)
     wm = new_model("cuda", cp["config"]).eval()
     wm.load_state_dict(cp["model"])
     out.mkdir(parents=True, exist_ok=False)
     src = capture(cp, actor, seed)
     for tick in reversed(STARTS):
-        collect(cp, actor, wm, src, out, tick, seed)
+        collect(cp, actor, wm, src, out, tick, seed, full=full)
 
 
 if __name__ == "__main__":
@@ -164,4 +175,9 @@ if __name__ == "__main__":
     p.add_argument("path", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--seed", type=int, default=3411)
+    p.add_argument(
+        "--full",
+        action="store_true",
+        help="Record full physical rewards and P35 diagnostics",
+    )
     run(**vars(p.parse_args()))

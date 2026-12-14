@@ -51,7 +51,7 @@ def read(src, tick):
             "tile": ix % len(z["top"]),
             "action": order,
             "wm": returns(z["wm_reward"], z["wm_failed"]),
-            "physical": returns(z["reward"], z["failed"][:32]),
+            "physical": returns(z["reward"][:32], z["failed"][:32]),
             "projection": projected(z, row),
             "local": (z["short"][:, :, row] >= 0).any(1),
             "both2": t[:, :, 1].all(1),
