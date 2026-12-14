@@ -27,6 +27,14 @@ def effects(dd, fd, df, ff):
     }
 
 
+def fixed_coordinates(state, command, predicted, nominal):
+    return nominal.expand_as(predicted), predicted
+
+
+def fixed_query(state, command, predicted, nominal):
+    return predicted, nominal.expand_as(predicted)
+
+
 def instant(cp, actor, row, seed, source):
     size = source["active"].shape[1]
     e, geo, sensor = environment(cp, row, size, seed)
@@ -52,10 +60,15 @@ def instant(cp, actor, row, seed, source):
         fixed = sensor.features(state, refs.int())[0].view(size, 2, 51)
         sensor.fpm_active.fill_(True)
         dd = live.view(size, 2, 51)
-        fd = dd.clone()
-        fd[..., :2] = fixed[..., :2]
-        df = fixed.clone()
-        df[..., :2] = dd[..., :2]
+        sensor.center_policy = fixed_coordinates
+        fd = sensor.features(state, refs.int())[0].view_as(dd)
+        sensor.center_policy = fixed_query
+        df = sensor.features(state, refs.int())[0].view_as(dd)
+        sensor.center_policy = None
+        torch.testing.assert_close(fd[..., :2], fixed[..., :2], atol=0, rtol=0)
+        torch.testing.assert_close(fd[..., 2:], dd[..., 2:], atol=0, rtol=0)
+        torch.testing.assert_close(df[..., :2], dd[..., :2], atol=0, rtol=0)
+        torch.testing.assert_close(df[..., 2:], fixed[..., 2:], atol=0, rtol=0)
         hist = torch.stack(
             [
                 proprioception(raw[k], e.joints.default, prev[k])

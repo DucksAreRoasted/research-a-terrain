@@ -47,7 +47,13 @@ class GpuCourseDepth:
         query_block=128,
         refresh_imagination=True,
         representation="H",
+        center_policy=None,
     ):
+        # Optional stateless callback(state, command, predicted, nominal) ->
+        # (actor coordinates, query centers), both [batch, 2, 2] in root-frame meters.
+        if center_policy is not None and query_layout != "tgi":
+            raise ValueError("Independent centers require TGI windows")
+        self.center_policy = center_policy
         if query_block < 1:
             raise ValueError("Expected a positive predictor block size")
         if representation not in ("H", "HV", "HVA") or (representation != "H" and query_layout != "tgi"):
@@ -165,9 +171,8 @@ class GpuCourseDepth:
         grid = self.grid
         yaw = heading(rotations)[:, :2, :2]
         if self.predictor is not None:
-            inputs = foothold_input(
-                state, self.command(state) if command is None else command
-            )
+            cmd = self.command(state) if command is None else command
+            inputs = foothold_input(state, cmd)
             if self.scan_grad not in ("fpm", "both"):
                 inputs = inputs.detach()
             # Use identical GEMM shapes for collection and reconstructed imagination starts.
@@ -188,12 +193,23 @@ class GpuCourseDepth:
                 blocks.append(output[: len(block)])
             centers = torch.cat(blocks)
             if self.tgi:
-                centers = torch.where(self.fpm_active, centers, self.nominal)
+                actor_centers = query_centers = centers
+                if self.center_policy is not None:
+                    actor_centers, query_centers = self.center_policy(state, cmd, centers, self.nominal)
+                    for value in (actor_centers, query_centers):
+                        if (value.shape != centers.shape or value.device != centers.device
+                                or value.dtype != centers.dtype):
+                            raise ValueError("Center policy must preserve FPM shape, device and dtype")
+                    if self.scan_grad not in ("fpm", "both"):
+                        actor_centers = actor_centers.detach()
+                centers = torch.where(self.fpm_active, actor_centers, self.nominal)
+                sample = (centers if self.center_policy is None else
+                          torch.where(self.fpm_active, query_centers, self.nominal))
                 waist = expmap(state[2][:, 12:15, None] * self.waist_axes)
                 yaw_link = rotations @ waist[:, 0]
                 torso = positions + mv(yaw_link, self.waist_offset)
                 torso_r = yaw_link @ waist[:, 1] @ waist[:, 2]
-                foot = positions[:, None] + centers @ rotations[:, :, :2].mT
+                foot = positions[:, None] + sample @ rotations[:, :, :2].mT
                 sensor_xy = ((foot - torso[:, None]) @ torso_r)[..., :2]
                 cells = ((sensor_xy + self.half_scan) / 0.05).round()[
                     :, :, None
@@ -248,7 +264,7 @@ class GpuCourseDepth:
                         scan = torch.cat((scan, age.view(-1, 2, 49)), -1)
                 if details is not None:
                     details.update(
-                        cells=cells, centers=centers, xy=xy, z=z, source=source
+                        cells=cells, centers=centers, query_centers=sample, xy=xy, z=z, source=source
                     )
                 counts = z.isfinite().sum(1)
                 return scan.flatten(1), counts if per_row else counts.sum()

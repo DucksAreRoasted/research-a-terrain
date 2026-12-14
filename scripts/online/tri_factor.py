@@ -80,10 +80,11 @@ def cross(raw, fixed, nominal, live):
 
 def run(cp, actor, row, args):
     n = 6 * args.repeats
-    count = n * len(MODES)
+    modes = MODES[:1] if args.baseline_only else MODES
+    count = n * len(modes)
     e, geo, sensor = environment(cp, row, count, args.seed)
     for b in (e.qpos, e.qvel, e.ctrl):
-        b[n:] = b[:n].repeat(len(MODES) - 1, 1)
+        b[n:] = b[:n].repeat(len(modes) - 1, 1)
     warm = wp.to_torch(e.sim.wp_data.qacc_warmstart)
     lag = torch.arange(HISTORY - 1, -1, -1, device=e.device)
     history = e.qpos.new_zeros(count, HISTORY, FRAME)
@@ -100,14 +101,16 @@ def run(cp, actor, row, args):
             (history[:, 1:], proprioception(raw, e.joints.default, prev)[:, None]), 1
         )
         scan = sensor.observe(raw, e.steps, e.episode, tick)
-        sensor.fpm_active.fill_(False)
-        recent = sensor.sequence[ix, None] - sensor.lag
-        slots = sensor.rows[ix, None] * sensor.capacity + recent % sensor.capacity
-        fixed = sensor.features(
-            unpack(raw[ix]), slots.masked_fill(recent < 0, -1).int()
-        )[0]
-        sensor.fpm_active.fill_(True)
-        x = cross(scan, fixed.view(2, n, 2, 51), sensor.nominal, active[5 * n :])
+        x = scan
+        if not args.baseline_only:
+            sensor.fpm_active.fill_(False)
+            recent = sensor.sequence[ix, None] - sensor.lag
+            slots = sensor.rows[ix, None] * sensor.capacity + recent % sensor.capacity
+            fixed = sensor.features(
+                unpack(raw[ix]), slots.masked_fill(recent < 0, -1).int()
+            )[0]
+            sensor.fpm_active.fill_(True)
+            x = cross(scan, fixed.view(2, n, 2, 51), sensor.nominal, active[5 * n :])
         valid += active * (x.view(count, 2, 51)[:, :, 2:] != 2).float().mean((1, 2))
         u = act(actor, history, e.steps[:, None] >= lag, geo.command(unpack(raw)), x)
         logs.append(
@@ -154,7 +157,7 @@ def run(cp, actor, row, args):
                 "row": row,
                 "kind": e.atlas.specs[i % 6][1].kind,
                 "trial": (i % n) // 6,
-                "mode": MODES[i // n],
+                "mode": modes[i // n],
                 "passed": int(passed[i]),
                 "fell": int(fallen[i]),
                 "exited": int(exited[i]),
@@ -177,12 +180,25 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[1, 3, 5, 7, 9])
     p.add_argument("--seed", type=int, default=111)
     p.add_argument("--repeats", type=int, default=4)
+    p.add_argument(
+        "--baseline-only",
+        action="store_true",
+        help="Record unmodified routes for independent branch evaluation",
+    )
     args = p.parse_args()
     torch.manual_seed(args.seed)
     cp, actor = load(args.checkpoint)
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "protocol.json").write_text(
-        json.dumps({**vars(args), "sha256": SHA, "modes": MODES}, default=str, indent=2)
+        json.dumps(
+            {
+                **vars(args),
+                "sha256": SHA,
+                "modes": MODES[:1] if args.baseline_only else MODES,
+            },
+            default=str,
+            indent=2,
+        )
     )
     for row in args.rows:
         run(cp, actor, row, args)
