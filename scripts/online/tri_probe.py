@@ -114,7 +114,7 @@ def act(actor, history, mask, cmd, scan):
     return actor.transform(actor.mean(history, mask, cmd, scan)).clamp(-10, 10)
 
 
-def forecast(sensor, e, geo, actor, wm, history, scan, impulse):
+def forecast(sensor, e, geo, actor, wm, history, scan, impulse, *, observe=None):
     """Branch before a pulse. Reuse only past camera slots. Finish before live sensor writes."""
     m = impulse.shape[1]
     rows = sensor.rows[:m]
@@ -123,8 +123,11 @@ def forecast(sensor, e, geo, actor, wm, history, scan, impulse):
         + (sensor.sequence[:m, None] - sensor.lag) % sensor.capacity
     )
     stamps = sensor.slot_ticks[refs]
+    slots = len(impulse) // EXPOSURE_STEPS + 1
+    if m * slots > sensor.branch_shape[0] * sensor.branch_shape[1]:
+        raise ValueError("Insufficient depth scratch for forecast")
     scratch = (
-        torch.arange(m * 7, dtype=torch.int32, device=e.device).reshape(m, 7)
+        torch.arange(m * slots, dtype=torch.int32, device=e.device).reshape(m, slots)
         + sensor.live_slots
     )
     steps = e.steps[:m].clone()
@@ -134,7 +137,7 @@ def forecast(sensor, e, geo, actor, wm, history, scan, impulse):
     history = history[:m].clone()
     mask = torch.ones(history.shape[:2], device=e.device, dtype=torch.bool)
     result = []
-    for j in range(H):
+    for j in range(len(impulse)):
         cmd = geo.command(st)
         features = depth(st, cmd)
         if j == 0:
@@ -147,6 +150,8 @@ def forecast(sensor, e, geo, actor, wm, history, scan, impulse):
         st, pred, force = dynamics_step(wm, geo, st, target, prev, with_force=True)
         contact = pred[:, 70:72].sigmoid()
         r, _ = e.feedback_reward.score(st, cmd, contact, target, prev, force)
+        if observe is not None:
+            observe(st)
         result.append(
             (
                 r,
