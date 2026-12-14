@@ -138,7 +138,10 @@ def forecast(sensor, e, geo, actor, wm, history, scan, impulse):
         cmd = geo.command(st)
         features = depth(st, cmd)
         if j == 0:
-            torch.testing.assert_close(features, scan[:m], rtol=0, atol=0)
+            # Different GEMM batch sizes can differ by a float32 rounding unit.
+            torch.testing.assert_close(
+                features, scan[:m], rtol=0, atol=torch.finfo(torch.float32).eps
+            )
         u = (act(actor, history, mask, cmd, features) + impulse[j]).clamp(-10, 10)
         target = e.joints.targets(u)
         st, pred, force = dynamics_step(wm, geo, st, target, prev, with_force=True)
@@ -250,6 +253,7 @@ def probe(cp, actor, wm, args, kind, x, h, lateral, ref, fork):
             "loads",
         )
     }
+    components = {}
     delayed = []
     for tick in range(stop):
         # Warp contact reductions are not bitwise deterministic. Replicate the
@@ -329,9 +333,13 @@ def probe(cp, actor, wm, args, kind, x, h, lateral, ref, fork):
         following, target, failed, _ = e.step(u)
         nxt = unpack(following)
         contact = e.foot_forces[:, -1].norm(dim=-1) > 1.0
+        terms = {} if 0 <= j < H else None
         reward, _ = e.feedback_reward.score(
-            nxt, cmd, contact.float(), target, prev, e.foot_forces.mean(1)
+            nxt, cmd, contact.float(), target, prev, e.foot_forces.mean(1), terms=terms
         )
+        if terms:
+            for key, value in terms.items():
+                components.setdefault("real_" + key, []).append(value[:m].clone())
         for k, v in {
             "state": raw[:n],
             "scan": scan,
@@ -345,6 +353,7 @@ def probe(cp, actor, wm, args, kind, x, h, lateral, ref, fork):
         }.items():
             log[k].append(v)
     out = {k: torch.stack(v) for k, v in log.items()}
+    out.update({k: torch.stack(v) for k, v in components.items()})
     out.update(prediction, first=obstacle.first)
     return out
 
