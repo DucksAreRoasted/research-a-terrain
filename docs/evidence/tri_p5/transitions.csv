@@ -1,0 +1,7 @@
+rule,passed_96,passed_192,delayed,regressed
+base,385,530,159,14
+lcb,381,526,156,11
+mean,376,527,162,11
+noop,395,531,148,12
+sham,394,526,147,15
+worst,377,531,164,10

@@ -56,7 +56,7 @@ def parameters(split, edit):
     dx, dh, dy, dw = EDITS[edit] if isinstance(edit, str) else edit
     return [
         (x + dx, h + dh, y + dy if w else 0, w + dw if w else 0)
-        for x, h, y, w in ANCHORS[split]
+        for x, h, y, w in (ANCHORS[split] if isinstance(split, str) else split)
     ]
 
 
@@ -142,7 +142,10 @@ def prefix(cp, actor, split, n, seed):
         _, _, failed, done = e.step(u)
         live &= ~(failed | done)
     clearance = (
-        max_x.new_tensor([p[0] - 0.02 for p in ANCHORS[split]]).repeat(r) - max_x
+        max_x.new_tensor(
+            [p[0] - 0.02 for p in (ANCHORS[split] if isinstance(split, str) else split)]
+        ).repeat(r)
+        - max_x
     )
     return {
         "photos": torch.stack(photos),
@@ -156,7 +159,19 @@ def prefix(cp, actor, split, n, seed):
     }
 
 
-def simulate(cp, actor, wm, split, edit, src, seed, *, prediction_only=False):
+def simulate(
+    cp,
+    actor,
+    wm,
+    split,
+    edit,
+    src,
+    seed,
+    *,
+    prediction_only=False,
+    observer=None,
+    followup=None,
+):
     n = len(src["keep"])
     m = n * len(PULSES)
     e, geo, sensor = course_environment(cp, scene(split, edit), m, seed, True)
@@ -187,8 +202,20 @@ def simulate(cp, actor, wm, split, edit, src, seed, *, prediction_only=False):
         )
     if prediction_only:
         return {k: pred[k].cpu().numpy() for k in ("wm_reward", "wm_failed")}
+    if observer is not None:
+        observer.attach(e, geo, parameters(split, edit))
     logs = []
-    length = 96 if edit == "center" or edit.startswith("hidden") else H
+    length = (
+        96
+        if observer is not None
+        or edit == "center"
+        or (isinstance(edit, str) and edit.startswith("hidden"))
+        else H
+    )
+    if followup is not None:
+        if followup < length:
+            raise ValueError("Cannot shorten forecast audit")
+        length = followup
     for j in range(length):
         raw = e.state()
         prev = e.joints.from_controls(e.ctrl)
@@ -212,6 +239,7 @@ def simulate(cp, actor, wm, split, edit, src, seed, *, prediction_only=False):
         )
         logs.append(
             {
+                **(observer.measure(st) if observer is not None else {}),
                 "reward": reward,
                 "failed": failed,
                 "x": nxt[:, 0] - e.origins[:, 0],

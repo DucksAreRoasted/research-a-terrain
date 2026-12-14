@@ -8,7 +8,8 @@ from research_a.robots.g1 import CONTROL_DECIMATION, FEET_NAMES
 
 
 class FootLoads:
-    def __init__(self, env):
+    def __init__(self, env, *, top_geoms=None):
+        self.top_geoms = top_geoms
         self.env = env
         self.data = d = env.sim.wp_data
         device = env.device
@@ -42,6 +43,13 @@ class FootLoads:
             & (side >= 0)
             & (second | (bodies[:, 1] == 0))
         )
+        if self.top_geoms is not None:
+            # Keep only upward-facing contacts on each world's selected obstacle.
+            ground = torch.where(second, geom[:, 0], geom[:, 1])
+            nz = wp.to_torch(d.contact.frame).reshape(-1, 3, 3)[:, 0, 2]
+            valid &= (ground == self.top_geoms[world]) & (
+                torch.where(second, nz, -nz) >= 0.9
+            )
         side = side.clamp_min(0)
         body = self.bodies[side]
         delta = wp.to_torch(d.contact.pos) - wp.to_torch(d.xpos)[world, body]
