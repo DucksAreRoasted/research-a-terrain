@@ -18,7 +18,6 @@ from scripts.online.tri_stone_rank import capture
 from scripts.online.tri_stone_shift import Rows
 from scripts.online.tri_stone_shift_report import onset
 
-F = T + 25
 MENU = (
     "baseline",
     "right_roll+",
@@ -36,10 +35,13 @@ def layout(seed):
     return k % N, slot % len(MENU), slot // len(MENU)
 
 
-def pulses(joints, like, side):
+def pulses(joints, like, side, offset=25, delay=0):
     phase = torch.arange(1, 33, device=like.device)
-    envelope = torch.sin(torch.pi * phase / 18).clamp_min(0) * (phase < 18)
-    tail = torch.sin(torch.pi * (25 + phase) / 28).clamp_min(0) * (phase < 3)
+    pulse = (phase - delay).clamp_min(0)
+    envelope = torch.sin(torch.pi * pulse / 18).clamp_min(0) * (pulse < 18)
+    tail = torch.sin(torch.pi * (offset + phase) / 28).clamp_min(0) * (
+        phase < 28 - offset
+    )
     u = like.new_zeros(32, len(MENU), 29)
     for name, sign in (("hip", 1), ("ankle", -1)):
         u[:, :, joints.names.index(f"left_{name}_roll_joint")] = (
@@ -64,7 +66,8 @@ def update(e, hist):
     return raw, prev, hist
 
 
-def prefix(cp, actor, src, base, seed, side):
+def prefix(cp, actor, src, base, seed, side, offset=25):
+    fork = T + offset
     e, geo, sensor = course_environment(cp, local_scene(side), N, seed, False)
     e.contact_observer = obs = Rows(e)
     raw = src["state"][T]
@@ -81,7 +84,7 @@ def prefix(cp, actor, src, base, seed, side):
         e.steps.fill_(tick)
         scan = sensor.observe(photos[tick], e.steps, e.episode, tick)
     logs = []
-    for j in range(25):
+    for j in range(offset):
         if j:
             raw, _, hist = update(e, hist)
             scan = sensor.observe(raw, e.steps, e.episode, T + j)
@@ -102,11 +105,11 @@ def prefix(cp, actor, src, base, seed, side):
             (nxt, geo.feet(unpack(nxt))[0] - e.origins[:, None], obs.force.clone())
         )
     raw, prev, hist = update(e, hist)
-    photos[F] = raw
-    scan = sensor.observe(raw, e.steps, e.episode, F)
+    photos[fork] = raw
+    scan = sensor.observe(raw, e.steps, e.episode, fork)
     states, feet, force = [torch.stack(x).cpu().numpy() for x in zip(*logs)]
     assert np.isfinite(force).all()
-    live = np.ones((25, N), bool)
+    live = np.ones((offset, N), bool)
     left = onset(force, live, 35, 20)[:, 0, 1]
     right = onset(force, live, 35, 20)[:, 1, 1:3]
     index = np.maximum(left, 0) // 10
@@ -123,7 +126,10 @@ def prefix(cp, actor, src, base, seed, side):
     return photos, prev, hist, warm.clone(), scan, evidence
 
 
-def branches(cp, actor, wm, snapshot, seed, side, out, horizon=32):
+def branches(
+    cp, actor, wm, snapshot, seed, side, out, horizon=32, offset=25, base=None, delay=0
+):
+    fork = T + offset
     photos, prev0, hist0, warm, scan0, data = snapshot
     start, action, rep = layout(seed)
     m = len(start)
@@ -131,23 +137,35 @@ def branches(cp, actor, wm, snapshot, seed, side, out, horizon=32):
         cp, local_scene(side), m, seed, True, horizon=horizon
     )
     e.contact_observer = obs = Rows(e)
-    raw = photos[F][start]
+    raw = photos[fork][start]
     e.qpos.copy_(raw[:, :36])
     e.qvel.copy_(raw[:, 36:])
     e.ctrl.copy_(e.joints.controls(prev0[start]))
     wp.to_torch(e.sim.wp_data.qacc_warmstart).copy_(warm[start])
     hist = hist0[start]
     mask = torch.ones(m, HISTORY, dtype=torch.bool, device=e.device)
-    for tick in range(F - 70, F + 1, 5):
+    for tick in range(fork - 70, fork + 1, 5):
         e.steps.fill_(tick)
         scan = sensor.observe(photos[tick][start], e.steps, e.episode, tick)
     torch.testing.assert_close(scan, scan0[start], atol=2e-6, rtol=0)
     torch.testing.assert_close(e.state(), raw, atol=0, rtol=0)
-    u = pulses(e.joints, raw, side)[:, action]
+    u = pulses(e.joints, raw, side, offset, delay)[:, action]
+    plan = None
+    if offset < 20:
+        plan = (base[offset:20, start] - e.joints.default) * 4
+        data.update(
+            offset=offset,
+            delay=delay,
+            plan=plan.cpu().numpy(),
+            refresh=sensor.refresh_imagination,
+        )
+        assert (data["left"] < 0).all() and (data["prior_right"] < 0).all()
     if horizon > 32:
-        reference = forecast(sensor, e, geo, actor, wm, hist, scan, u)
+        reference = forecast(sensor, e, geo, actor, wm, hist, scan, u, plan=plan)
         u = torch.cat([u, u.new_zeros(horizon - 32, m, 29)])
-    pred = forecast(sensor, e, geo, actor, wm, hist, scan, u)
+    pred = forecast(sensor, e, geo, actor, wm, hist, scan, u, plan=plan)
+    if plan is not None:
+        data["wm_pos"] = pred["wm_pos"].cpu().numpy()
     extra = []
     if horizon > 32:
         for key in reference:
@@ -155,7 +173,7 @@ def branches(cp, actor, wm, snapshot, seed, side, out, horizon=32):
                 pred[key][:32], reference[key], atol=2e-6, rtol=0
             )
         data.update(
-            photos=torch.stack([photos[tick] for tick in range(F - 70, F + 1, 5)])
+            photos=torch.stack([photos[tick] for tick in range(fork - 70, fork + 1, 5)])
             .cpu()
             .numpy(),
             hist=hist0.cpu().numpy(),
@@ -167,11 +185,15 @@ def branches(cp, actor, wm, snapshot, seed, side, out, horizon=32):
     live = torch.ones_like(e.steps, dtype=torch.bool)
     log = []
     audit = []
-    for j in range(1050 - F):
+    for j in range(1050 - fork):
         if j:
             raw, _, hist = update(e, hist)
-            scan = sensor.observe(raw, e.steps, e.episode, F + j)
-        v = act(actor, hist, mask, geo.command(unpack(raw)), scan)
+            scan = sensor.observe(raw, e.steps, e.episode, fork + j)
+        v = (
+            plan[j]
+            if plan is not None and j < len(plan)
+            else act(actor, hist, mask, geo.command(unpack(raw)), scan)
+        )
         if j < 32:
             v = (v + u[j]).clamp(-10, 10)
         if horizon > 32 and j < horizon:
@@ -237,7 +259,7 @@ def branches(cp, actor, wm, snapshot, seed, side, out, horizon=32):
     assert np.isfinite(force).all()
     length = valid.sum(0)
     end = length - 1
-    assert ((failed | passed)[end, np.arange(m)] | (length == 1050 - F)).all()
+    assert ((failed | passed)[end, np.arange(m)] | (length == 1050 - fork)).all()
     force = np.pad(force, ((0, 0), (0, 0), (0, 0), (0, 0), (0, 6)))
     if horizon > 32:
         assert len(extra) == horizon
@@ -284,16 +306,33 @@ def branches(cp, actor, wm, snapshot, seed, side, out, horizon=32):
 
 
 @torch.no_grad()
-def run(path, out, seed, horizon=32):
+def run(path, out, seed, horizon=32, offset=25, paired=False):
     cp, actor = load(path)
     wm = new_model("cuda", cp["config"]).eval()
     wm.load_state_dict(cp["model"])
     out.mkdir(parents=True, exist_ok=False)
+    if paired:
+        assert offset == 10 and horizon == 32
+        (out / "late").mkdir()
     src = capture(cp, actor, seed)
     base = plan(cp, actor, wm, src, seed)
     for side in (-1, 1):
-        snapshot = prefix(cp, actor, src, base, seed, side)
-        branches(cp, actor, wm, snapshot, seed, side, out, horizon)
+        snapshot = prefix(cp, actor, src, base, seed, side, offset)
+        branches(cp, actor, wm, snapshot, seed, side, out, horizon, offset, base)
+        if paired:
+            branches(
+                cp,
+                actor,
+                wm,
+                snapshot,
+                seed,
+                side,
+                out / "late",
+                horizon,
+                offset,
+                base,
+                delay=15,
+            )
 
 
 if __name__ == "__main__":
@@ -302,4 +341,6 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--horizon", type=int, choices=(32, 64), default=32)
+    p.add_argument("--offset", type=int, choices=(10, 25), default=25)
+    p.add_argument("--paired", action="store_true")
     run(**vars(p.parse_args()))

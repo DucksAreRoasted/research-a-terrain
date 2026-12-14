@@ -115,7 +115,18 @@ def act(actor, history, mask, cmd, scan):
 
 
 def forecast(
-    sensor, e, geo, actor, wm, history, scan, impulse, *, observe=None, lanes=None
+    sensor,
+    e,
+    geo,
+    actor,
+    wm,
+    history,
+    scan,
+    impulse,
+    *,
+    observe=None,
+    lanes=None,
+    plan=None,
 ):
     """Branch before a pulse. Reuse only past camera slots. Finish before live sensor writes."""
     m = impulse.shape[1]
@@ -151,7 +162,12 @@ def forecast(
                 rtol=0,
                 atol=2e-6 if lanes is not None else torch.finfo(torch.float32).eps,
             )
-        u = (act(actor, history, mask, cmd, features) + impulse[j]).clamp(-10, 10)
+        base = (
+            plan[j]
+            if plan is not None and j < len(plan)
+            else act(actor, history, mask, cmd, features)
+        )
+        u = (base + impulse[j]).clamp(-10, 10)
         target = e.joints.targets(u)
         st, pred, force = dynamics_step(wm, geo, st, target, prev, with_force=True)
         contact = pred[:, 70:72].sigmoid()
