@@ -122,8 +122,8 @@ def mask(score, n):
     return result
 
 
-def evaluate(d, model, split):
-    s = scores(model, d[FEATURES])
+def evaluate(d, model, split, *, scorer=scores):
+    s = scorer(model, d[FEATURES])
     for name, v in s.items():
         d["score_" + name] = v
     for rate in [1.0, 0.9, 0.75, 0.5, None]:

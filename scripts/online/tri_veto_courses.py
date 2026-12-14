@@ -3,6 +3,7 @@
 import argparse
 import json
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -19,9 +20,9 @@ from scripts.online.tri_factor import SHA, course_environment, load, run
 OFFSET = 16000
 
 
-def make_env(cp, row, count, seed, imagine=False):
+def make_env(cp, row, count, seed, imagine=False, *, offset=OFFSET):
     specs = [
-        (name + "_veto", replace(cfg, seed=cfg.seed + OFFSET))
+        (name + "_veto", replace(cfg, seed=cfg.seed + offset))
         for name, cfg in stage_specs("D", "validation", [row], box_layout="v2")
     ]
     atlas = TerrainCourse(specs, pit_floor=cp["config"]["pit_floor"])
@@ -34,8 +35,10 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("root", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[4, 7, 9])
+    p.add_argument("--offset", type=int, default=OFFSET)
+    p.add_argument("--seed", type=int, default=333)
     args = p.parse_args()
-    args.seed = 333
+    factory = partial(make_env, offset=args.offset)
     args.repeats = 4
     args.baseline_only = True
     args.out = args.root / "factor"
@@ -47,21 +50,19 @@ def main():
     wm = new_model("cuda", cp["config"]).eval()
     wm.load_state_dict(cp["model"])
     (args.root / "veto_protocol.json").write_text(
-        json.dumps(
-            {**vars(args), "sha256": SHA, "offset": OFFSET}, default=str, indent=2
-        )
+        json.dumps({**vars(args), "sha256": SHA}, default=str, indent=2)
     )
     frames = []
     for row in args.rows:
-        run(cp, actor, row, args, make_env=make_env)
+        run(cp, actor, row, args, make_env=factory)
         with np.load(args.out / f"row{row}.npz") as f:
             source = dict(f)
         records, z = branch(
-            cp, actor, wm, row, args.seed, source, TICKS, make_env=make_env
+            cp, actor, wm, row, args.seed, source, TICKS, make_env=factory
         )
         save(dest / f"row{row}.csv", records)
         np.savez_compressed(dest / f"row{row}_150.npz", **z)
-        frames.append(extract(cp, wm, args.root, row, args.seed, make_env=make_env))
+        frames.append(extract(cp, wm, args.root, row, args.seed, make_env=factory))
         print("checked", row, len(records), flush=True)
     pd.concat(frames, ignore_index=True).to_csv(
         args.root / "fresh.csv.gz",

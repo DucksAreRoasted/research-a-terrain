@@ -1,0 +1,15 @@
+{
+  "checkpoint": "results/D1213-109/run/weights_8500.pt",
+  "root": "results/tri/p17",
+  "rows": [
+    3,
+    6,
+    8
+  ],
+  "offset": 17000,
+  "seed": 444,
+  "repeats": 4,
+  "baseline_only": true,
+  "out": "results/tri/p17/factor",
+  "sha256": "097382c7bf5fdef009908c77f8ad6ce94a6b9092820de482509a1e398effe488"
+}
