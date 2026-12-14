@@ -193,3 +193,15 @@ def test_route_summary_separates_hardest_row_from_all_rows(tmp_path):
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="four repeats"):
         aggregate(tmp_path)
+
+
+def test_guarded_site_needs_visible_baseline_and_robust_alternative():
+    from research_a.online.tri_goals import choose_site
+
+    offsets = torch.tensor([[0.0, 0.0], [0.06, 0.045]])
+    z = torch.zeros(4, 2, 5, 9)
+    z[0, 0] = torch.nan
+    z[1:, 0, :, :4] = 0.12
+    z[1, 1, 0] = torch.nan
+    z[2, 1] = -1.0
+    assert choose_site(z, offsets, guarded=True).tolist() == [0, 0, 0, 1]

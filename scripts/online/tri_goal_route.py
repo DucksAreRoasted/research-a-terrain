@@ -27,6 +27,11 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--row", type=int, default=9)
+    p.add_argument(
+        "--guarded",
+        action="store_true",
+        help="Compare bounded corrections against the same clock",
+    )
     args = p.parse_args()
     cp, actor = load(args.checkpoint)
     cfg = cp["config"]
@@ -36,6 +41,8 @@ def main():
     )
     n = len(atlas.tiles) * 4
     modes = ("d8500", "old_control", "phase", "phase_control")
+    if args.guarded:
+        modes = ("phase", "guarded_control")
     count = n * len(modes)
     e = TerrainG1(count, cfg, atlas, max_steps=1050, seed=111)
     for x in (e.qpos, e.qvel, e.ctrl):
@@ -46,8 +53,12 @@ def main():
         if mode == "d8500":
             options = {"fpm_online": True, "fpm_weights": cp["fpm"]}
         else:
-            policy = ReactiveGoals if mode == "old_control" else PhaseGoals
-            options = {"goal_policy": policy(n, e.device)}
+            policy = (
+                ReactiveGoals(n, e.device)
+                if mode == "old_control"
+                else PhaseGoals(n, e.device, guarded=mode == "guarded_control")
+            )
+            options = {"goal_policy": policy}
         sensor = GpuCourseDepth(
             atlas,
             n,
@@ -121,7 +132,7 @@ def main():
             "passed": bool(passed[i]),
             "fell": bool(fallen[i]),
             "far": float(far[i]),
-            "corrections": int(events[i]) if i >= n else 0,
+            "corrections": int(events[i]),
         }
         for i in range(count)
     ]

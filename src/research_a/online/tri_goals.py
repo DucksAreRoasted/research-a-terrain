@@ -127,7 +127,7 @@ class ReactiveGoals:
         return out.clamp(-10, 10)
 
 
-def choose_site(z, offsets):
+def choose_site(z, offsets, *, guarded=False):
     """Prefer known support under the whole sole. Unknown or deep ground cannot win."""
     center = z[..., 4:5]
     valid = center.isfinite() & (center.abs() < 0.24)
@@ -135,6 +135,13 @@ def choose_site(z, offsets):
     robust = support.mean(-1) - 0.5 * support.std(-1, correction=0)
     # Changing stride is costly. Avoid short steps when probing across a void.
     score = robust - offsets.norm(dim=-1) * 1.25 - (offsets[:, 0] < 0).float() * 0.07
+    if guarded:
+        # Avoid reacting to an unseen footprint or treating a hole as a low tread.
+        coverage = z.isfinite().float().mean((-1, -2))
+        strong = (support.amin(-1) >= 6 / 9) & (coverage >= 0.8)
+        credible = (coverage[..., 0] >= 0.75) & (robust[..., 0] < 0.65)
+        best, idx = score.masked_fill(~strong, -torch.inf).max(-1)
+        return torch.where(credible & (best > score[..., 0] + 0.22), idx, 0)
     best, idx = score.max(-1)
     return torch.where((best > 0.48) & (best > score[..., 0] + 0.08), idx, 0)
 
@@ -142,8 +149,9 @@ def choose_site(z, offsets):
 class PhaseGoals(ReactiveGoals):
     """Estimate remaining travel from foot contact events. No learned predictor."""
 
-    def __init__(self, count, device):
+    def __init__(self, count, device, *, guarded=False):
         super().__init__(count, device)
+        self.guarded = guarded
         self.stance_age = torch.full_like(self.age, 12)
         self.side_shift = torch.zeros_like(self.shift)
         self.delta = self.shift.new_tensor(
@@ -179,8 +187,14 @@ class PhaseGoals(ReactiveGoals):
             xy = pos[:, None, :2] + query.flatten(1, 4) @ heading(rot)[:, :2, :2].mT
             heights, _ = surfaces.read(refs, xy)
             relative = heights - pos[:, 2:3] + 0.75
-            idx = choose_site(relative.view(-1, 2, len(self.delta), 5, 9), self.delta)
+            idx = choose_site(
+                relative.view(-1, 2, len(self.delta), 5, 9),
+                self.delta,
+                guarded=self.guarded,
+            )
             step = self.delta[idx]
+            if self.guarded:
+                step = step.clamp(-0.025, 0.025)
             self.shift = torch.where(self.age == 0, step[..., 0], self.shift)
             self.side_shift = torch.where(self.age == 0, step[..., 1], self.side_shift)
         return centers
@@ -189,6 +203,8 @@ class PhaseGoals(ReactiveGoals):
         out = action.clone()
         for i, name in enumerate(("left", "right")):
             gain = ((18 - self.age[:, i]) / 6).clamp(0, 1) / (0.70 * 0.25)
+            if self.guarded:
+                gain = ((12 - self.age[:, i]) / 5).clamp(0, 1) / (0.70 * 0.25)
             for axis, displacement in (
                 ("pitch", -self.shift[:, i]),
                 ("roll", self.side_shift[:, i]),
