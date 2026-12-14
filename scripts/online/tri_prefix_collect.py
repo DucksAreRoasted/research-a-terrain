@@ -77,7 +77,7 @@ def depth_branch(sensor, m):
 
 
 @torch.no_grad()
-def run(cp, actor, wm, root, out, level, only_controls=False):
+def setup_fork(cp, root, level):
     cfg = cp["config"]
     model = flat_model()
     device = torch.device("cuda:0")
@@ -135,6 +135,28 @@ def run(cp, actor, wm, root, out, level, only_controls=False):
         scan = sensor.observe(grab("state", j), steps + j + 75, steps, 75 + j)
     torch.testing.assert_close(scan, grab("scan"), rtol=0, atol=2e-6)
     perturb = offsets(joints, n, device)
+    return (
+        z,
+        geo,
+        joints,
+        reward,
+        sensor,
+        hist,
+        mask,
+        perturb,
+        grab("state"),
+        grab("prev"),
+    )
+
+
+@torch.no_grad()
+def run(cp, actor, wm, root, out, level, only_controls=False):
+    z, geo, joints, reward, sensor, hist, mask, perturb, start, previous = setup_fork(
+        cp, root, level
+    )
+    device = start.device
+    m = len(start)
+    n = len(z["keep"])
     first = onset(z["loaded"][:, :n], z["failed"][:, :n], 1)
     actual, original = [
         torch.as_tensor(z[k], device=device) for k in ["target", "wm_target"]
@@ -144,8 +166,8 @@ def run(cp, actor, wm, root, out, level, only_controls=False):
         arms = list(schedules(first)) + arms
     for name, rule, live in arms:
         sel = torch.as_tensor(np.tile(rule, (1, 6)), device=device)
-        st = unpack(grab("state"))
-        prev = grab("prev")
+        st = unpack(start)
+        prev = previous
         history = hist
         if live:
             depth = depth_branch(sensor, m)
