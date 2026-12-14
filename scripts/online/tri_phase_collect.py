@@ -30,7 +30,7 @@ def missing(geo, reward, raw):
 
 
 @torch.no_grad()
-def collect(path, out, seed, n, probe=None):
+def collect(path, out, seed, n, probe=None, *, observer=None):
     cp, actor = load(path)
     cfg = cp["config"]
     run = cp["run"]
@@ -128,6 +128,8 @@ def collect(path, out, seed, n, probe=None):
     c = Collector(e, actor, seed=seed + 1, course=geo, depth=sensor)
     if probe:
         probe.setup(cp, actor, geo, e, atlas, seed)
+    if observer is not None:
+        observer.attach(e, geo, cp, atlas)
     replay = c.replay
     rng = torch.Generator(device=e.device).manual_seed(seed + 10001)
     chunks = []
@@ -156,6 +158,8 @@ def collect(path, out, seed, n, probe=None):
             [missing(geo, e.feedback_reward, r) for r in raw.split(1024)]
         ).reshape(50, n, 2)
         block["velocity"] = replay.data["state"][slots, :, 36:39]
+        if observer is not None:
+            block.update(observer.read(replay, slots))
         chunks.append({k: v.cpu().numpy() for k, v in block.items()})
         if 350 <= stop <= 1300:
             t, env = replay.sample_indices(
