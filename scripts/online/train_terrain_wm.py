@@ -228,7 +228,10 @@ def imagined_loss(
             terrain = depth(state) if depth is not None else None
         final_features = observation(actor, geo, state, history, mask, terrain)[2]
     values.append(critic(final_features).squeeze(-1))
-    total, labels = flat_returns(rewards, alive, values, events, event_delay=geo.reward.touchdown_delay)
+    total, labels = flat_returns(
+        rewards, alive, values, events, event_delay=geo.reward.touchdown_delay,
+        recovery_weight=geo.reward.recovery_weight,
+    )
     if getattr(actor, "gated", False):
         # The physical minibatch already carries the mirror constraint.
         loss = -total.mean()
@@ -680,6 +683,8 @@ def parse_training_args(argv=None):
         "--actor-backend", choices=("eager", "compile", "cuda-graph")
     )
     parser.add_argument("--check-graph", action="store_true")
+    parser.add_argument("--recovery-weight", type=float,
+                        help="Actor-only discounted first-failure cost and survival gradient guard (default 0, off)")
     parser.add_argument("--margin-weight", type=float, help="P0 padded sole cost, zero disables")
     parser.add_argument("--touchdown-delay", type=int, help="P1 extra actor steps after risky contact")
     parser.add_argument("--actor-compiler", choices=("inductor", "aot_eager", "eager"),
@@ -800,7 +805,7 @@ def parse_training_args(argv=None):
                 parser.error("Cannot change --envs on resume. The checkpoint stores one state per world.")
             args.c_profile = profile
         overrides = set()
-        overrides.update(k for k in ("margin_weight", "touchdown_delay") if getattr(args, k) is not None)
+        overrides.update(k for k in ("margin_weight", "touchdown_delay", "recovery_weight") if getattr(args, k) is not None)
         if args.actor_compiler is not None:
             overrides.add("actor_compiler")
         saved_layout = restart["run"].get("box_layout") or restart["config"].get("box_layout", "v1")
@@ -827,6 +832,12 @@ def parse_training_args(argv=None):
                 setattr(args, key, restart["run"][key])
     args.actor_compiler = args.actor_compiler or "inductor"
     new_cold = args.tgi_cold and not args.resume
+    if args.recovery_weight is None:
+        args.recovery_weight = 0.0
+    if not 0 <= args.recovery_weight < math.inf:
+        parser.error("--recovery-weight must be finite and nonnegative")
+    if args.recovery_weight and not args.tgi_cold:
+        parser.error("--recovery-weight requires --tgi-cold")
     if args.margin_weight is None:
         args.margin_weight = 2.0 if new_cold else 0.
     if args.touchdown_delay is None:
@@ -1034,7 +1045,8 @@ def main():
         parser.error("Representation ablations require the unified from-scratch camera actor")
     config["representation"] = args.representation
     config["rising_edge"] = args.rising_edge
-    config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay)
+    config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay,
+                  recovery_weight=args.recovery_weight)
     config["forward_stride"] = args.forward_stride or config.get("forward_stride", 1)
     config["correction_limit"] = args.correction_limit or config.get("correction_limit", 1.)
     config["terrain_adapter"] = args.terrain_adapter or checkpoint["config"].get("terrain_adapter", False)
@@ -1143,6 +1155,7 @@ def main():
     geo.reward = env.feedback_reward or TerrainReward(geo, env.joints)
     geo.reward.margin_weight = args.margin_weight
     geo.reward.touchdown_delay = args.touchdown_delay
+    geo.reward.recovery_weight = args.recovery_weight
     if args.from_scratch:
         config.update(course_fused_actor=True, course_legacy_skip=False)
         actor = StepActor(config).to(env.device)

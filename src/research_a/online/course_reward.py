@@ -37,6 +37,7 @@ class TerrainReward(FlatReward):
         self.rims = None
         self.margin_weight = 0.
         self.touchdown_delay = 0
+        self.recovery_weight = 0.0
         self.void_height = BOTTOM if tgi else -2.0
         surface = geo.terrain
         self.columns = surface.columns

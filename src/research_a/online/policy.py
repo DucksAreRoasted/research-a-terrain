@@ -74,16 +74,35 @@ def frame(state, default, target):
     return torch.cat((-r[:, 2, :], mv(r.mT, v), w, q - default, dq, target), 1)
 
 
-def flat_returns(rewards, survival, values, events=None, *, event_delay=0):
-    """Delay only the actor bootstrap. The horizon still caps the continuation."""
+def flat_returns(
+    rewards, survival, values, events=None, *, event_delay=0, recovery_weight=0.0
+):
+    """Delay only the actor bootstrap. Optional recovery spans the full horizon.
+
+    A negative continuation can give the actor a direct incentive to terminate.
+    Guard only that derivative, preserving the derivative through future values.
+    The additional cost is the discounted probability of first failure. It is
+    actor-only and does not stop at the touchdown bootstrap.
+    """
+    if not 0 <= recovery_weight < math.inf:
+        raise ValueError("Expected a finite nonnegative recovery weight")
     if event_delay < 0:
         raise ValueError("Negative event delay")
     g = values[-1]
     returns = []
+    if recovery_weight:
+        failure = torch.zeros_like(g)
     for t in reversed(range(len(rewards))):
         if events is not None and t >= event_delay:
             g = torch.where(events[t - event_delay], values[t + 1], g)
-        g = rewards[t] + 0.99 * survival[t] * g
+        if recovery_weight:
+            s = survival[t]
+            # Zero forward correction. d(s*g)/ds becomes max(g, 0).
+            correction = (s - s.detach()) * (-g.detach()).clamp_min(0)
+            g = rewards[t] + 0.99 * (s * g + correction)
+            failure = (1 - s) + 0.99 * s * failure
+        else:
+            g = rewards[t] + 0.99 * survival[t] * g
         returns.append(g)
     lam = values[-1].detach()
     targets = []
@@ -92,7 +111,10 @@ def flat_returns(rewards, survival, values, events=None, *, event_delay=0):
     ):
         lam = r.detach() + 0.99 * alive.detach() * (0.05 * v.detach() + 0.95 * lam)
         targets.append(lam)
-    return returns[-1], torch.stack(targets[::-1])
+    total = returns[-1]
+    if recovery_weight:
+        total = total - recovery_weight * failure
+    return total, torch.stack(targets[::-1])
 
 
 def balance_cost(state, command, geo):
