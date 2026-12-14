@@ -53,7 +53,7 @@ EDITS = {
 
 
 def parameters(split, edit):
-    dx, dh, dy, dw = EDITS[edit]
+    dx, dh, dy, dw = EDITS[edit] if isinstance(edit, str) else edit
     return [
         (x + dx, h + dh, y + dy if w else 0, w + dw if w else 0)
         for x, h, y, w in ANCHORS[split]
@@ -156,7 +156,7 @@ def prefix(cp, actor, split, n, seed):
     }
 
 
-def simulate(cp, actor, wm, split, edit, src, seed):
+def simulate(cp, actor, wm, split, edit, src, seed, *, prediction_only=False):
     n = len(src["keep"])
     m = n * len(PULSES)
     e, geo, sensor = course_environment(cp, scene(split, edit), m, seed, True)
@@ -185,6 +185,8 @@ def simulate(cp, actor, wm, split, edit, src, seed):
         torch.testing.assert_close(
             pred["wm_target"][0, :n], src["target"], atol=2e-5, rtol=0
         )
+    if prediction_only:
+        return {k: pred[k].cpu().numpy() for k in ("wm_reward", "wm_failed")}
     logs = []
     length = 96 if edit == "center" or edit.startswith("hidden") else H
     for j in range(length):
