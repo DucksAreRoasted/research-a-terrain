@@ -125,3 +125,75 @@ class ReactiveGoals:
             out[:, joints.names.index(name + "_hip_pitch_joint")] -= amount
             out[:, joints.names.index(name + "_ankle_pitch_joint")] += amount
         return out.clamp(-10, 10)
+
+
+def choose_site(z, offsets):
+    """Prefer known support under the whole sole. Unknown or deep ground cannot win."""
+    center = z[..., 4:5]
+    valid = center.isfinite() & (center.abs() < 0.24)
+    support = (((z - center).abs() < 0.045) & valid).float().mean(-1)
+    robust = support.mean(-1) - 0.5 * support.std(-1, correction=0)
+    # Changing stride is costly. Avoid short steps when probing across a void.
+    score = robust - offsets.norm(dim=-1) * 1.25 - (offsets[:, 0] < 0).float() * 0.07
+    best, idx = score.max(-1)
+    return torch.where((best > 0.48) & (best > score[..., 0] + 0.08), idx, 0)
+
+
+class PhaseGoals(ReactiveGoals):
+    """Estimate remaining travel from foot contact events. No learned predictor."""
+
+    def __init__(self, count, device):
+        super().__init__(count, device)
+        self.stance_age = torch.full_like(self.age, 12)
+        self.side_shift = torch.zeros_like(self.shift)
+        self.delta = self.shift.new_tensor(
+            [(x, y) for x in (0.0, 0.06, -0.05, 0.11) for y in (0.0, 0.045, -0.045)]
+        )
+        self.jitter = self.shift.new_tensor(
+            [[0.0, 0.0], [0.025, 0.0], [-0.025, 0.0], [0.0, 0.02], [0.0, -0.02]]
+        )
+
+    def advance(self, load):
+        previous = self.loaded
+        super().advance(load)
+        self.stance_age = torch.where(self.loaded & ~previous, 0, self.stance_age + 1)
+        self.side_shift.masked_fill_(self.loaded, 0)
+
+    def __call__(self, state, command, surfaces, refs):
+        pos, rot = state[:2]
+        # At touchdown a new stride starts. The swing window shortens until landing.
+        horizon = torch.where(
+            self.loaded,
+            (1.25 - 0.02 * self.stance_age).clamp(0.76, 1.25),
+            (0.79 - 0.02 * self.age).clamp(0.32, 0.79),
+        )
+        centers = horizon[..., None] * command[:, None, :2]
+        centers[..., 1] += self.sign
+        if (self.age == 0).any():
+            query = (
+                centers[:, :, None, None, None, :]
+                + self.delta[:, None, None, :]
+                + self.jitter[:, None, :]
+                + self.sole
+            )
+            xy = pos[:, None, :2] + query.flatten(1, 4) @ heading(rot)[:, :2, :2].mT
+            heights, _ = surfaces.read(refs, xy)
+            relative = heights - pos[:, 2:3] + 0.75
+            idx = choose_site(relative.view(-1, 2, len(self.delta), 5, 9), self.delta)
+            step = self.delta[idx]
+            self.shift = torch.where(self.age == 0, step[..., 0], self.shift)
+            self.side_shift = torch.where(self.age == 0, step[..., 1], self.side_shift)
+        return centers
+
+    def apply(self, joints, action):
+        out = action.clone()
+        for i, name in enumerate(("left", "right")):
+            gain = ((18 - self.age[:, i]) / 6).clamp(0, 1) / (0.70 * 0.25)
+            for axis, displacement in (
+                ("pitch", -self.shift[:, i]),
+                ("roll", self.side_shift[:, i]),
+            ):
+                amount = (gain * displacement).clamp(-0.40, 0.40)
+                out[:, joints.names.index(f"{name}_hip_{axis}_joint")] += amount
+                out[:, joints.names.index(f"{name}_ankle_{axis}_joint")] -= amount
+        return out.clamp(-10, 10)

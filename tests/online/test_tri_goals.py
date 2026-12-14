@@ -111,3 +111,85 @@ def test_toe_off_correction_never_changes_window_and_stops_on_load():
     torch.testing.assert_close(goals.shift, torch.tensor([[0.05, 0.0]]))
     goals.advance(torch.tensor([[45.0, 45.0]]))
     assert not goals.shift.any()
+
+
+def test_phase_windows_restart_with_contact_and_follow_swing():
+    from research_a.online.tri_goals import PhaseGoals
+
+    class Flat:
+        def read(self, refs, xy):
+            return xy[..., 0] * 0, None
+
+    policy = PhaseGoals(1, "cpu")
+    state = (torch.tensor([[0.0, 0.0, 0.75]]), torch.eye(3)[None])
+    command = torch.tensor([[0.45, 0.0, 0.0]])
+    policy.advance(torch.tensor([[50.0, 50.0]]))
+    a = policy(state, command, Flat(), None)
+    policy.advance(torch.tensor([[0.0, 50.0]]))
+    b = policy(state, command, Flat(), None)
+    policy.advance(torch.tensor([[0.0, 50.0]]))
+    c = policy(state, command, Flat(), None)
+    assert a[0, 0, 0] > b[0, 0, 0] > c[0, 0, 0]
+    assert not policy.shift.any() and not policy.side_shift.any()
+    policy.side_shift.fill_(0.04)
+    policy.advance(torch.tensor([[35.0, 50.0]]))
+    assert not policy.side_shift.any()
+    torch.testing.assert_close(policy(state, command, Flat(), None)[0, 0], a[0, 0])
+
+
+def test_site_choice_rejects_void_and_checks_lateral_support():
+    from research_a.online.tri_goals import choose_site
+
+    offsets = torch.tensor([[0.0, 0.0], [0.11, 0.0], [0.0, 0.045]])
+    heights = torch.full((4, 3, 5, 9), torch.nan)
+    heights[1] = 0.0
+    heights[2, 1] = -1.0
+    heights[2, 2] = 0.04
+    heights[3, 1] = 0.04
+    assert choose_site(heights, offsets).tolist() == [0, 0, 2, 1]
+
+
+def test_lateral_control_sign_release_and_inactive_foot():
+    from research_a.online.tri_goals import PhaseGoals
+
+    policy = PhaseGoals(1, "cpu")
+    policy.age.zero_()
+    policy.side_shift[0, 1] = 0.045
+    joints = SimpleNamespace(
+        names=[
+            f"{side}_{part}_{axis}_joint"
+            for side in ("left", "right")
+            for part in ("hip", "ankle")
+            for axis in ("pitch", "roll")
+        ]
+    )
+    action = torch.zeros(1, 29)
+    result = policy.apply(joints, action)
+    assert not action.any()
+    assert result[0, 5] > 0 and result[0, 7] < 0 and not result[0, :4].any()
+    policy.age.fill_(18)
+    torch.testing.assert_close(policy.apply(joints, action), action)
+
+
+def test_route_summary_separates_hardest_row_from_all_rows(tmp_path):
+    import json
+
+    from scripts.online.tri_goal_report import KINDS, MODES, ROWS, SHA, aggregate
+
+    for row in ROWS:
+        records = [
+            {"kind": k, "trial": i, "mode": m, "passed": row != 9, "far": 2.0}
+            for k in KINDS
+            for i in range(4)
+            for m in MODES
+        ]
+        payload = {"source": SHA, "seed": 111, "row": row, "records": records}
+        path = tmp_path / f"row{row}.json"
+        path.write_text(json.dumps(payload))
+    stones = aggregate(tmp_path)["d8500"]["stepping_stones"]
+    assert stones["passed_by_row"] == [4, 4, 4, 4, 0]
+    assert stones["passed_of_20"] == 16
+    records.pop()
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="four repeats"):
+        aggregate(tmp_path)
