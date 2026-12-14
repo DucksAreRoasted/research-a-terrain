@@ -1,0 +1,195 @@
+{
+  "A": {
+    "pairs": 0,
+    "patch_pairs": 0,
+    "time_s": 718.5567131498829,
+    "median_step_s": 1.3757443274371326,
+    "changed": 0
+  },
+  "B": {
+    "pairs": 8000,
+    "patch_pairs": 8000,
+    "time_s": 886.1682872283272,
+    "median_step_s": 1.6914318050257862,
+    "changed": 500
+  },
+  "captured": 498,
+  "eager": 3.369759743101895,
+  "graph": 1.6817537737078965,
+  "speedup": 2.003717664133625,
+  "gaps": {
+    "n": 20,
+    "A": 20,
+    "B": 20,
+    "gain": 0,
+    "loss": 0,
+    "details": [
+      {
+        "falls": 0,
+        "exits": 0,
+        "landings": 1139,
+        "low_coverage": 337,
+        "low_rate": 0.295873573309921,
+        "farthest_m": 7.653726863861084
+      },
+      {
+        "falls": 0,
+        "exits": 0,
+        "landings": 1173,
+        "low_coverage": 321,
+        "low_rate": 0.27365728900255754,
+        "farthest_m": 7.6537031650543215
+      }
+    ]
+  },
+  "random_boxes": {
+    "n": 20,
+    "A": 20,
+    "B": 18,
+    "gain": 0,
+    "loss": 2,
+    "details": [
+      {
+        "falls": 0,
+        "exits": 0,
+        "landings": 1305,
+        "low_coverage": 669,
+        "low_rate": 0.5126436781609195,
+        "farthest_m": 7.653563022613525
+      },
+      {
+        "falls": 2,
+        "exits": 0,
+        "landings": 1285,
+        "low_coverage": 638,
+        "low_rate": 0.4964980544747082,
+        "farthest_m": 7.131573581695557
+      }
+    ]
+  },
+  "random_rough": {
+    "n": 20,
+    "A": 19,
+    "B": 18,
+    "gain": 0,
+    "loss": 1,
+    "details": [
+      {
+        "falls": 1,
+        "exits": 0,
+        "landings": 1182,
+        "low_coverage": 433,
+        "low_rate": 0.3663282571912014,
+        "farthest_m": 7.466668140888214
+      },
+      {
+        "falls": 2,
+        "exits": 0,
+        "landings": 1186,
+        "low_coverage": 379,
+        "low_rate": 0.31956155143338955,
+        "farthest_m": 7.27564035654068
+      }
+    ]
+  },
+  "slopes_ridges": {
+    "n": 20,
+    "A": 20,
+    "B": 20,
+    "gain": 0,
+    "loss": 0,
+    "details": [
+      {
+        "falls": 0,
+        "exits": 0,
+        "landings": 1118,
+        "low_coverage": 406,
+        "low_rate": 0.3631484794275492,
+        "farthest_m": 7.653499794006348
+      },
+      {
+        "falls": 0,
+        "exits": 0,
+        "landings": 1166,
+        "low_coverage": 368,
+        "low_rate": 0.3156089193825043,
+        "farthest_m": 7.653931713104248
+      }
+    ]
+  },
+  "stairs": {
+    "n": 20,
+    "A": 20,
+    "B": 19,
+    "gain": 0,
+    "loss": 1,
+    "details": [
+      {
+        "falls": 0,
+        "exits": 0,
+        "landings": 1531,
+        "low_coverage": 811,
+        "low_rate": 0.5297191378184193,
+        "farthest_m": 7.653805494308472
+      },
+      {
+        "falls": 1,
+        "exits": 0,
+        "landings": 1490,
+        "low_coverage": 788,
+        "low_rate": 0.5288590604026846,
+        "farthest_m": 7.446890425682068
+      }
+    ]
+  },
+  "stepping_stones": {
+    "n": 20,
+    "A": 16,
+    "B": 16,
+    "gain": 0,
+    "loss": 0,
+    "details": [
+      {
+        "falls": 4,
+        "exits": 0,
+        "landings": 1013,
+        "low_coverage": 372,
+        "low_rate": 0.36722606120434353,
+        "farthest_m": 6.557395029067993
+      },
+      {
+        "falls": 4,
+        "exits": 0,
+        "landings": 1010,
+        "low_coverage": 379,
+        "low_rate": 0.37524752475247525,
+        "farthest_m": 6.557747411727905
+      }
+    ]
+  },
+  "all": {
+    "n": 120,
+    "A": 115,
+    "B": 111,
+    "gain": 0,
+    "loss": 4,
+    "details": [
+      {
+        "falls": 5,
+        "exits": 0,
+        "landings": 7288,
+        "low_coverage": 3028,
+        "low_rate": 0.4154774972557629,
+        "farthest_m": 7.439776390790939
+      },
+      {
+        "falls": 9,
+        "exits": 0,
+        "landings": 7310,
+        "low_coverage": 2873,
+        "low_rate": 0.3930232558139535,
+        "farthest_m": 7.2865811089674635
+      }
+    ]
+  }
+}
