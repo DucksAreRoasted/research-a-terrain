@@ -1,0 +1,66 @@
+{
+  "sha256": "097382c7bf5fdef009908c77f8ad6ce94a6b9092820de482509a1e398effe488",
+  "seed": 707,
+  "worlds": 192,
+  "ticks": 1400,
+  "replay_capacity": 200,
+  "snapshot_stops": [
+    350,
+    400,
+    450,
+    500,
+    550,
+    600,
+    650,
+    700,
+    750,
+    800,
+    850,
+    900,
+    950,
+    1000,
+    1050,
+    1100,
+    1150,
+    1200,
+    1250,
+    1300
+  ],
+  "actor": "actor",
+  "fpm_round": 8500,
+  "imagined": false,
+  "training": {
+    "envs": 4096,
+    "actor_batch": 2048,
+    "start_sampling": "uniform",
+    "actor_horizon": 32,
+    "touchdown_delay": 5,
+    "physical_noise": 0.1,
+    "imag_noise": 0.2,
+    "sensor_noise": true,
+    "train_rows": [
+      11
+    ],
+    "box_layout": "v2",
+    "support_replay": true,
+    "support_from": 1515
+  },
+  "log": {
+    "round": 8500,
+    "course_levels": [
+      12,
+      12,
+      12,
+      12,
+      12,
+      12
+    ],
+    "gait_unlocked": true,
+    "actor_support_draws": 0,
+    "touchdown_event_fraction": 0.0005035400390625,
+    "collection_fpm_version": 8499,
+    "imagination_fpm_version": 8500
+  },
+  "scene_sha256": "312eb4a4f5a399124aa491713a25cc3e62c21c3f5a5acc547fcf0194f8ec8897",
+  "rays_sha256": "f9e6b6eb84364ede07e7b09f4aa5b239f52e9c97927a90c725261244fe20a03c"
+}

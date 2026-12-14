@@ -1,0 +1,8 @@
+family,full,push,landing,landing_complete,trigger,trigger_complete,risk,risk_complete,n
+gaps,6610,0,6674,6378,0,0,0,0,6848
+random_boxes,6595,0,6481,6158,543,483,484,425,6873
+random_rough,6524,0,6661,6546,44,41,35,34,6731
+slopes_ridges,7091,0,7243,7104,141,130,132,122,7377
+stairs,6118,47,6055,5819,208,172,185,150,6333
+stepping_stones,6562,65,6631,6448,16,12,16,12,6798
+total,39500,112,39745,38453,952,838,852,743,40960
