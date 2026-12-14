@@ -83,11 +83,11 @@ def cross(raw, fixed, nominal, live):
     return y.view_as(raw)
 
 
-def run(cp, actor, row, args):
+def run(cp, actor, row, args, *, make_env=environment):
     n = 6 * args.repeats
     modes = MODES[:1] if args.baseline_only else MODES
     count = n * len(modes)
-    e, geo, sensor = environment(cp, row, count, args.seed)
+    e, geo, sensor = make_env(cp, row, count, args.seed)
     for b in (e.qpos, e.qvel, e.ctrl):
         b[n:] = b[:n].repeat(len(modes) - 1, 1)
     warm = wp.to_torch(e.sim.wp_data.qacc_warmstart)

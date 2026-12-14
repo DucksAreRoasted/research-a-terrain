@@ -20,12 +20,12 @@ from scripts.online.tri_probe import PULSES, H, act, forecast, offsets
 TICKS = (150, 300, 450, 600, 750)
 
 
-def branch(cp, actor, wm, row, seed, source, ticks):
+def branch(cp, actor, wm, row, seed, source, ticks, *, make_env=environment):
     # Tile IDs must remain in their original order for simulation and termination.
     size = source["active"].shape[1]
     n = size * len(ticks)
     m = len(PULSES) * n
-    e, geo, sensor = environment(cp, row, m, seed, True)
+    e, geo, sensor = make_env(cp, row, m, seed, True)
     ix = np.tile(np.arange(size), len(ticks))
     at = np.repeat(ticks, size)
     keep = source["active"][at, ix]

@@ -73,7 +73,7 @@ def candidates(z, w, row):
 
 
 @torch.no_grad()
-def extract(cp, wm, root, row, seed):
+def extract(cp, wm, root, row, seed, *, make_env=environment):
     with np.load(root / "factor" / f"row{row}.npz") as f:
         states, prev = f["state"], f["prev"]
     parts = []
@@ -83,7 +83,7 @@ def extract(cp, wm, root, row, seed):
         at = np.where(z["keep"], z["ticks"], 100)
         lane = z["lanes"]
         m = len(at) * len(PULSES)
-        env, geo, _ = environment(cp, row, m, seed, True)
+        env, geo, _ = make_env(cp, row, m, seed, True)
 
         def batch(a, at=at, lane=lane, env=env):
             return torch.as_tensor(a[at, lane], device=env.device).repeat(
