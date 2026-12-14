@@ -112,7 +112,7 @@ def collect(path, out, seed, n, probe=None, *, observer=None):
         n,
         e.device,
         actor_batch=2048 if probe else 0,
-        horizon=64 if probe else 32,
+        horizon=getattr(probe, "horizon", 64) if probe else 32,
         forward_stride=cfg["forward_stride"],
         cache_frames=run["depth_cache_frames"],
         query_block=run["fpm_query_block"],
