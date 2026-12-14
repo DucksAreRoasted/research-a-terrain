@@ -9,7 +9,7 @@ import warp as wp
 
 from research_a.models.rollout import unpack
 from research_a.online.collector import proprioception
-from research_a.online.dynamics import new_model
+from research_a.online.dynamics import dynamics_step, new_model
 from research_a.online.replay import HISTORY
 from scripts.online.tri_factor import course_environment, load
 from scripts.online.tri_probe import act, forecast
@@ -123,11 +123,13 @@ def prefix(cp, actor, src, base, seed, side):
     return photos, prev, hist, warm.clone(), scan, evidence
 
 
-def branches(cp, actor, wm, snapshot, seed, side, out):
+def branches(cp, actor, wm, snapshot, seed, side, out, horizon=32):
     photos, prev0, hist0, warm, scan0, data = snapshot
     start, action, rep = layout(seed)
     m = len(start)
-    e, geo, sensor = course_environment(cp, local_scene(side), m, seed, True)
+    e, geo, sensor = course_environment(
+        cp, local_scene(side), m, seed, True, horizon=horizon
+    )
     e.contact_observer = obs = Rows(e)
     raw = photos[F][start]
     e.qpos.copy_(raw[:, :36])
@@ -142,7 +144,26 @@ def branches(cp, actor, wm, snapshot, seed, side, out):
     torch.testing.assert_close(scan, scan0[start], atol=2e-6, rtol=0)
     torch.testing.assert_close(e.state(), raw, atol=0, rtol=0)
     u = pulses(e.joints, raw, side)[:, action]
+    if horizon > 32:
+        reference = forecast(sensor, e, geo, actor, wm, hist, scan, u)
+        u = torch.cat([u, u.new_zeros(horizon - 32, m, 29)])
     pred = forecast(sensor, e, geo, actor, wm, hist, scan, u)
+    extra = []
+    if horizon > 32:
+        for key in reference:
+            torch.testing.assert_close(
+                pred[key][:32], reference[key], atol=2e-6, rtol=0
+            )
+        data.update(
+            photos=torch.stack([photos[tick] for tick in range(F - 70, F + 1, 5)])
+            .cpu()
+            .numpy(),
+            hist=hist0.cpu().numpy(),
+            scan=scan0.cpu().numpy(),
+            refresh=sensor.refresh_imagination,
+        )
+        forced = unpack(raw)
+        last = prev0[start]
     live = torch.ones_like(e.steps, dtype=torch.bool)
     log = []
     audit = []
@@ -153,10 +174,38 @@ def branches(cp, actor, wm, snapshot, seed, side, out):
         v = act(actor, hist, mask, geo.command(unpack(raw)), scan)
         if j < 32:
             v = (v + u[j]).clamp(-10, 10)
+        if horizon > 32 and j < horizon:
+            prev = e.joints.from_controls(e.ctrl)
+            cmd = geo.command(unpack(raw))
         nxt, target, failed, done = e.step(v)
         if j == 0:
             torch.testing.assert_close(target, pred["wm_target"][0], rtol=0, atol=2e-5)
-        if j < 32:
+        if horizon > 32 and j < horizon:
+            c = (e.foot_forces[:, -1].norm(dim=-1) > 1).float()
+            reward, _ = e.feedback_reward.score(
+                unpack(nxt), cmd, c, target, prev, e.foot_forces.mean(1)
+            )
+            fcmd = geo.command(forced)
+            forced, p, force = dynamics_step(
+                wm, geo, forced, target, last, with_force=True
+            )
+            fc = p[:, 70:72].sigmoid()
+            fr, _ = e.feedback_reward.score(forced, fcmd, fc, target, last, force)
+            extra.append(
+                (
+                    torch.where(live, reward, 0.0),
+                    failed,
+                    fr,
+                    e.feedback_reward.termination(forced, soft=False),
+                    geo.feet(forced)[0] - e.origins[:, None],
+                    fc,
+                    forced[0],
+                    (target - pred["wm_target"][j]).square().mean(1).sqrt(),
+                    c,
+                )
+            )
+            last = target
+        if j < horizon:
             audit.append(
                 (
                     nxt[:, :7],
@@ -182,7 +231,7 @@ def branches(cp, actor, wm, snapshot, seed, side, out):
                 int((data["left"] >= 0).sum()),
                 flush=True,
             )
-        if not live.any():
+        if not live.any() and (horizon == 32 or j + 1 >= horizon):
             break
     valid, failed, passed, force = [torch.stack(x).cpu().numpy() for x in zip(*log)]
     assert np.isfinite(force).all()
@@ -190,6 +239,25 @@ def branches(cp, actor, wm, snapshot, seed, side, out):
     end = length - 1
     assert ((failed | passed)[end, np.arange(m)] | (length == 1050 - F)).all()
     force = np.pad(force, ((0, 0), (0, 0), (0, 0), (0, 0), (0, 6)))
+    if horizon > 32:
+        assert len(extra) == horizon
+        for key, x in zip(
+            [
+                "reward",
+                "failed",
+                "forced_reward",
+                "forced_failed",
+                "forced_feet",
+                "forced_contact",
+                "forced_pos",
+                "action_rmse",
+                "contact",
+            ],
+            zip(*extra),
+            strict=True,
+        ):
+            data[key] = torch.stack(x).cpu().numpy()
+        data["wm_pos"] = pred["wm_pos"].cpu().numpy()
     pose, vel, feet = [torch.stack(x).cpu().numpy() for x in zip(*audit)]
     data.update(
         seed=seed,
@@ -216,7 +284,7 @@ def branches(cp, actor, wm, snapshot, seed, side, out):
 
 
 @torch.no_grad()
-def run(path, out, seed):
+def run(path, out, seed, horizon=32):
     cp, actor = load(path)
     wm = new_model("cuda", cp["config"]).eval()
     wm.load_state_dict(cp["model"])
@@ -225,7 +293,7 @@ def run(path, out, seed):
     base = plan(cp, actor, wm, src, seed)
     for side in (-1, 1):
         snapshot = prefix(cp, actor, src, base, seed, side)
-        branches(cp, actor, wm, snapshot, seed, side, out)
+        branches(cp, actor, wm, snapshot, seed, side, out, horizon)
 
 
 if __name__ == "__main__":
@@ -233,4 +301,5 @@ if __name__ == "__main__":
     p.add_argument("path", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--horizon", type=int, choices=(32, 64), default=32)
     run(**vars(p.parse_args()))

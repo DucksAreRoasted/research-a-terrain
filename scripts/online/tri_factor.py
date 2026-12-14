@@ -48,7 +48,7 @@ def environment(cp, row, count, seed, imagine=False):
     return course_environment(cp, atlas, count, seed, imagine)
 
 
-def course_environment(cp, atlas, count, seed, imagine):
+def course_environment(cp, atlas, count, seed, imagine, *, horizon=32):
     cfg = cp["config"]
     e = TerrainG1(count, cfg, atlas, max_steps=1050, seed=seed)
     geo = CourseGeometry(e.model, e.device, e.surface)
@@ -66,7 +66,7 @@ def course_environment(cp, atlas, count, seed, imagine):
         command=geo.command,
         fpm_online=True,
         mark_unknown=True,
-        **({"actor_batch": count, "horizon": 32} if imagine else {}),
+        **({"actor_batch": count, "horizon": horizon} if imagine else {}),
     )
     sensor.fpm_active.fill_(True)
     return e, geo, sensor
