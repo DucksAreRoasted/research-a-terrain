@@ -39,6 +39,8 @@ class Overlap:
         self.sim.actor = copy.deepcopy(collector.actor).requires_grad_(False)
         self.sim.depth = copy.copy(collector.depth)
         self.sim.depth.predictor = copy.deepcopy(collector.depth.predictor).requires_grad_(False)
+        if getattr(collector.depth, "btp", None) is not None:
+            self.sim.depth.btp = copy.deepcopy(collector.depth.btp).requires_grad_(False)
         self.sim.depth.coverage = torch.zeros_like(collector.depth.coverage)
         self.sim.depth.fpm_active = collector.depth.fpm_active.clone()
         self.stream = torch.cuda.default_stream(collector.env.device)
@@ -75,6 +77,8 @@ class Overlap:
         sim.actor.load_state_dict(src.actor.state_dict())
         sim.depth.predictor.load_state_dict(src.depth.predictor.state_dict())
         sim.depth.fpm_active.copy_(src.depth.fpm_active)
+        if getattr(src.depth, "btp", None) is not None:
+            sim.depth.btp.load_state_dict(src.depth.btp.state_dict())
         if hasattr(src.depth, "fpm_version"):
             sim.depth.fpm_version = src.depth.fpm_version
         sim.depth.coverage.zero_()

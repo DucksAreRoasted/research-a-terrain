@@ -130,6 +130,16 @@ class StepActor(ColdActor):
         self.scan_width = {"H": 102, "HV": 200, "HVA": 298}[config.get("representation", "H")]
         if self.recipe:
             self.extra_norm = RunningNorm(self.scan_width)
+        self.btp_head = None
+        if config.get("btp"):
+            from research_a.online.btp import WIDTH
+            if not (self.single_frame and self.fused and self.tgi_feedback and self.scan_width == 102):
+                raise ValueError("BTP requires the single-frame TGI H actor")
+            self.btp_head = nn.Sequential(
+                nn.Linear(99 + WIDTH, 96), nn.ELU(), nn.Linear(96, 29)
+            )
+            nn.init.zeros_(self.btp_head[-1].weight)
+            nn.init.zeros_(self.btp_head[-1].bias)
         self.rising_edge = config.get("rising_edge", False)
         self.directed_reward = config.get("directed_reward", config.get("terrain_adapter", False))
         self.correction_limit = config.get("correction_limit", 1.)
@@ -204,6 +214,10 @@ class StepActor(ColdActor):
 
     def mean(self, history, mask, command, terrain):
         if self.fused:
+            if self.btp_head is not None:
+                base = self.encode(history, mask, command, terrain[:, :self.scan_width])
+                features = torch.cat((base[:, :99], terrain[:, self.scan_width:]), 1)
+                return self.predict(base) + self.btp_head(features)
             mean = self.predict(self.encode(history, mask, command, terrain))
             return mean if self.terrain_residual is None else mean + self.terrain_residual(terrain)
         return super().mean(history, mask, command) + self.terrain_residual(terrain)

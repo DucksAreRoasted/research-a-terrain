@@ -49,6 +49,7 @@ class GpuCourseDepth:
         representation="H",
         center_policy=None,
         goal_policy=None,
+        btp=None,
     ):
         # Optional stateless callback(state, command, predicted, nominal) ->
         # (actor coordinates, query centers), both [batch, 2, 2] in root-frame meters.
@@ -59,6 +60,12 @@ class GpuCourseDepth:
             or center_policy is not None or truth_map is not None
         ):
             raise ValueError("Goal windows require PSTM without an FPM or center override")
+        if btp is not None and (
+            query_layout != "tgi" or not fpm_online or truth_map is not None
+            or representation != "H" or goal_policy is not None
+        ):
+            raise ValueError("BTP requires online FPM and H-only TGI PSTM")
+        self.btp = btp
         self.goal_policy = goal_policy
         self.center_policy = center_policy
         if query_block < 1:
@@ -219,7 +226,11 @@ class GpuCourseDepth:
                 centers = torch.where(self.fpm_active, actor_centers, self.nominal)
                 sample = (centers if self.center_policy is None else
                           torch.where(self.fpm_active, query_centers, self.nominal))
-                return self._windows(state, refs, centers, sample, per_row, details, ages)
+                scan, counts = self._windows(state, refs, centers, sample, per_row, details, ages)
+                if self.btp is not None:
+                    corridor = self.btp.corridor(state, cmd, self.surfaces, refs)
+                    scan = torch.cat((scan, corridor), 1)
+                return scan, counts
             if self.fpm_online:
                 # Project root-frame (x, y, 0) into the horizontal query frame.
                 centers = (centers @ rotations[:, :2, :2].mT) @ yaw

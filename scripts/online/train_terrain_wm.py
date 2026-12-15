@@ -247,10 +247,14 @@ def imagined_loss(
     ids = torch.randint(len(h), (min(len(h), 4096),), device=h.device)
     h, mask, cmd, terrain = h[ids], mask[ids], cmd[ids], terrain[ids]
     if actor.tgi_feedback:
-        feet = terrain.reshape(len(terrain), 2, -1).flip(1)
+        local = terrain[:, :102] if getattr(actor, "btp_head", None) is not None else terrain
+        feet = local.reshape(len(terrain), 2, -1).flip(1)
         centers = torch.stack((feet[..., 0], -feet[..., 1]), -1)
         patches = feet[..., 2:].reshape(len(feet), 2, -1, 7, 7).flip(-1).flatten(2)
         flipped = torch.cat((centers, patches), -1).flatten(1)
+        if getattr(actor, "btp_head", None) is not None:
+            from research_a.online.btp import mirror_corridor
+            flipped = torch.cat((flipped, mirror_corridor(terrain[:, 102:])), 1)
     else:
         flipped = terrain.reshape(-1, 2, 7, 5).flip(-1).flatten(1)
     original = actor.mean(h, mask, cmd, terrain)
@@ -498,6 +502,8 @@ class Imagination:
                         self.actor, loss, edited, tri_weight, len(pair.indices), gradients=gradients,
                     )
                     tri_stats["tri_graph_captured"] = captured
+                    if self.actor.btp_head is not None:
+                        trace = [(scan[:, :102], target, alive) for scan, target, alive in trace]
                     tri_stats.update(paired_metrics(trace))
         actor_grad = nn.utils.clip_grad_norm_(
             self.actor.parameters(), 1.0, error_if_nonfinite=True
@@ -555,7 +561,10 @@ def evaluate(
     fpm_weights=None,
     fpm_online=False,
     fpm_active=True,
+    btp=None,
 ):
+    if bool(config.get("btp")) != (btp is not None):
+        raise ValueError("BTP evaluation requires the corresponding predictor")
     if fpm_online and not fpm_active and query_layout != "tgi":
         query_layout = "feet"
     outcomes = []
@@ -578,7 +587,7 @@ def evaluate(
                     representation=config.get("representation", "H"),
                     forward_stride=config.get("forward_stride", 1),
                     query_layout=query_layout, fpm_weights=fpm_weights,
-                    command=geo.command, fpm_online=fpm_online,
+                    command=geo.command, fpm_online=fpm_online, btp=btp,
                     truth_map=e.feedback_reward if config.get("scan_source") == "truth" else None,
                     mark_unknown=config.get("scan_source") == "pstm",
                 )
@@ -817,6 +826,7 @@ def parse_training_args(argv=None):
     parser.add_argument("--symmetry-weight", type=float, default=2.)
     parser.add_argument("--imag-weight", type=float, default=.1)
     parser.add_argument("--max-kl", type=float, default=.05)
+    parser.add_argument("--btp", action="store_true", help="Fresh TGI run with body trajectory and FPM windows")
     preset = parser.parse_known_args(argv)[0]
     if preset.tgi_cold and not preset.resume:
         parser.set_defaults(from_scratch=True, imag_noise=.2, wm_contact="g1",
@@ -831,6 +841,10 @@ def parse_training_args(argv=None):
             parser.set_defaults(landing_backend="batched",
                                 wm_backend="compile" if preset.compile_wm else "cuda-graph")
     args = parser.parse_args(argv)
+    if args.btp and (not args.tgi_cold or args.resume or args.checkpoint is not None
+                     or args.recovery_starts or args.fpm_weights or args.representation != "H"
+                     or args.scan_source not in (None, "pstm") or args.freeze_imagined_depth):
+        parser.error("--btp requires fresh --tgi-cold training with live H-only PSTM and no imported weights")
     if args.unified_c and not args.resume:
         args.from_scratch = True
     continuous = args.from_scratch or args.resume
@@ -852,6 +866,8 @@ def parse_training_args(argv=None):
         if args.from_scratch or args.checkpoint is None:
             parser.error("--resume requires a continuous checkpoint")
         restart = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        if restart.get("config", {}).get("btp"):
+            parser.error("BTP runs start from scratch. Do not resume a BTP checkpoint.")
         if restart.get("weights_only"):
             parser.error("Evaluation weights cannot resume training. Use latest.pt, previous.pt, best.pt or models_N.pt.")
         if not restart.get("restart") or not restart["config"].get("continuous_course"):
@@ -1135,6 +1151,8 @@ def main():
         parser.error("Hiking edge reward requires TGI terrain feedback")
     if args.representation != "H" and (not args.from_scratch or args.terrain_adapter or args.scan_source != "pstm"):
         parser.error("Representation ablations require the unified from-scratch camera actor")
+    if args.btp:
+        config["btp"] = True
     config["representation"] = args.representation
     config["rising_edge"] = args.rising_edge
     config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay,
@@ -1316,6 +1334,11 @@ def main():
         ppo = UnifiedPPO(policy, args)
     elif args.physical_ppo:
         ppo = PhysicalPPO(policy, args.actor_lr, epochs=1 if continuous else None)
+    btp = body_trainer = None
+    if args.btp:
+        from research_a.online.btp import BodyTrajectory, BodyTrainer
+        btp = BodyTrajectory().to(env.device)
+        body_trainer = BodyTrainer(btp, args.seed + 615)
     if args.actor_observation == "pstm":
         if args.pstm_backend == "gpu":
             depth = GpuCourseDepth(
@@ -1330,7 +1353,7 @@ def main():
                 representation=args.representation,
                 scan_grad=args.scan_grad,
                 horizon=args.actor_horizon, query_layout=args.query_layout, fpm_weights=fpm_weights, command=geo.command,
-                fpm_online=args.fpm_online,
+                fpm_online=args.fpm_online, btp=btp,
                 truth_map=geo.reward if tgi and args.scan_source == "truth" else None,
                 mark_unknown=tgi and args.scan_source == "pstm",
             )
@@ -1560,6 +1583,8 @@ def main():
                 # Actor and FPM still have their pre-update weights. Keep simulation
                 # outside the compiled world backward, then overlap it with policy work.
                 pending.start(step_count, actor_updates, True)
+            if body_trainer is not None:
+                row.update(body_trainer.update(collector.replay, args.fpm_batch))
             if fpm_trainer:
                 row["fpm_active"] = fpm_active
                 row["collection_fpm_version"] = depth.fpm_version
@@ -1674,6 +1699,7 @@ def main():
                         repeats=args.eval_repeats, actor_observation=args.actor_observation,
                         pstm_backend=args.pstm_backend, query_layout=args.query_layout,
                         fpm_weights=fpm_weights, fpm_online=args.fpm_online, fpm_active=fpm_active,
+                        btp=btp,
                     )
                 if env.continuous:
                     from research_a.online import course_diagnostics
@@ -1719,6 +1745,7 @@ def main():
                         course_sampler=dict(tiles=[name for name, _ in atlas.specs], count=env.curriculum.count,
                                             outcomes=env.curriculum.outcomes,
                                             **(dict(current=env.curriculum.current) if args.transfer_stage else {})) if tgi else None,
+                        **({"btp": btp.state_dict()} if btp is not None else {}),
                         fpm=fpm_weights,
                         fpm_active=fpm_active,
                         fpm_round=fpm_offset + iteration if fpm_trainer else 0,

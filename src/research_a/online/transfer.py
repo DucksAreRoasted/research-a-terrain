@@ -45,6 +45,8 @@ def research_weights(snapshot):
     """Portable evaluation checkpoint. Excludes simulator, replay and optimizer state."""
     keys = ("round", "config", "run", "progress", "model", "actor", "ema",
             "critic", "fpm", "fpm_round", "fpm_active")
+    if snapshot["config"].get("btp"):
+        keys += ("btp",)
     return {**{k: snapshot[k] for k in keys}, "weights_only": True}
 
 

@@ -188,7 +188,8 @@ class Collector:
                 if not getattr(self.actor, "freeze_proprio_norm", False):
                     self.actor.norm.observe(frame, self.command)
                 if getattr(self.actor, "recipe", getattr(self.actor, "single_frame", False)):
-                    self.actor.extra_norm.update(terrain)
+                    local = terrain[:, :self.actor.scan_width] if getattr(self.actor, "btp_head", None) is not None else terrain
+                    self.actor.extra_norm.update(local)
             if self.actor.tgi_optim:
                 noise = torch.zeros_like(action)
                 raw = action.clamp(-10, 10)
