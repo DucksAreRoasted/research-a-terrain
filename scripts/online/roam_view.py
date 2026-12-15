@@ -185,7 +185,15 @@ def hud(sim, w, h, show_map, keys, overview):
     inside = 0 <= x - X[tier] < 8 and 0 <= y - Y[lane] < 8
     title = (LANES[lane] + "   /   " + LEVELS[tier]) if inside else "自由广场"
     im, d = panel(302, 160)
-    label(d, 16, 23, "G1   /   TERRAIN", 17, CYAN, True)
+    label(
+        d,
+        16,
+        23,
+        "G1   /   TERRAIN" if sim.classic else "G1   /   HIKING",
+        17,
+        CYAN,
+        True,
+    )
     label(d, 284, 23, f"M5    {sim.step} 轮", 14, DIM, False, "rm")
     label(d, 16, 59, title, 22, TEXT, True)
     status = (
@@ -236,7 +244,7 @@ def hud(sim, w, h, show_map, keys, overview):
     GL.glPopAttrib()
 
 
-def style(m):
+def style(m, classic):
     for i in range(m.ngeom):
         name = m.geom(i).name
         if not name.startswith("course_"):
@@ -251,6 +259,14 @@ def style(m):
             c = 0.54 * np.array([0.65, 0.71, 0.74]) + 0.46 * rgb
             if tile % 6 in (1, 3, 4):
                 c += 0.065 * (j % 2)
+            if not classic and tile % 6 == 1:
+                c += 0.10 * ((j // 2) % 2) - 0.06
+            if (
+                not classic
+                and tile % 6 == 0
+                and m.geom_type[i] == mj.mjtGeom.mjGEOM_MESH
+            ):
+                c = np.array([0.34, 0.40, 0.43]) + 0.04 * (j % 4)
             if tile % 6 == 4 and j > 2:
                 c -= 0.16
         m.geom_rgba[i, :3] = c
@@ -322,6 +338,10 @@ class DisplayPose:
         return self.data
 
 
+def orbit(azimuth, elevation, dx, dy):
+    return azimuth - dx * 0.25, float(np.clip(elevation - dy * 0.2, -85, -4))
+
+
 def run(sim, preview, verify=False):
     if not g.init():
         raise RuntimeError("OpenGL display unavailable")
@@ -337,7 +357,7 @@ def run(sim, preview, verify=False):
     g.swap_interval(0)
     m, d = sim.model, sim.data
     poses = DisplayPose(m)
-    style(m)
+    style(m, sim.classic)
     ctx = mj.MjrContext(m, mj.mjtFontScale.mjFONTSCALE_100)
     if preview or verify:
         mj.mjr_resizeOffscreen(1360, 800, ctx)
@@ -409,8 +429,9 @@ def run(sim, preview, verify=False):
     def mouse(win, x, y):
         nonlocal last, offset
         if not overview and last and g.get_mouse_button(win, g.MOUSE_BUTTON_LEFT):
-            offset += (x - last[0]) * 0.25
-            cam.elevation = np.clip(cam.elevation + (y - last[1]) * 0.2, -85, -4)
+            offset, cam.elevation = orbit(
+                offset, cam.elevation, x - last[0], y - last[1]
+            )
         last = (x, y)
 
     def focus(win, focused):
@@ -419,7 +440,9 @@ def run(sim, preview, verify=False):
             sim.paused = True
 
     def jump(win, button, action, mods):
-        nonlocal overview
+        nonlocal overview, last
+        if button == g.MOUSE_BUTTON_LEFT:
+            last = g.get_cursor_pos(win) if action == g.PRESS else None
         if (
             (not show_map and not overview)
             or button != g.MOUSE_BUTTON_LEFT
@@ -523,6 +546,7 @@ def run(sim, preview, verify=False):
             overhead.distance = h / (
                 2 * map_scale(w, h) * math.tan(math.radians(m.vis.global_.fovy / 2))
             )
+            opt.geomgroup[4] = int(not overview and not sim.classic)
             mj.mjv_updateScene(
                 m,
                 view,

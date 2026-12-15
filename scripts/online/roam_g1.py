@@ -18,6 +18,7 @@ from research_a.online.terrain_course import TerrainCourse, stage_specs
 from research_a.robots.g1 import CONTROL_DECIMATION
 from research_a.terrains.geometry import slab
 from scripts.online.evaluate_btp import load_policy
+from scripts.online.hiking_park import backdrop, hiking_tile
 
 ROOT = Path(__file__).resolve().parents[2]
 LANES = ("碎石起伏", "连续楼梯", "沟壑", "梅花桩", "交错箱体", "坡地山脊")
@@ -31,6 +32,8 @@ WIDTH, HEIGHT = 44.0, 62.0
 class Park(TerrainCourse):
     def add_to(self, spec):
         super().add_to(spec)
+        if not self.classic:
+            backdrop(spec)
         spec.add_texture(
             type=mj.mjtTexture.mjTEXTURE_SKYBOX,
             builtin=mj.mjtBuiltin.mjBUILTIN_GRADIENT,
@@ -49,8 +52,12 @@ class Park(TerrainCourse):
         )
 
 
-def make_map():
+def make_map(classic=False):
     atlas = Park(stage_specs("D", "validation", [1, 4, 8], box_layout="v2", m5=True))
+    atlas.classic = classic
+    if not classic:
+        for k, (parts, spawn) in enumerate(atlas.tiles):
+            atlas.tiles[k] = (hiking_tile(k % 6, k // 6) + [parts[-1]], spawn)
     locations = [(x, y, 0.0) for x in X for y in Y]
     roads = [slab(a, b, 0, HEIGHT) for a, b in ((0, 6), (14, 18), (26, 30), (38, 44))]
     for x in X:
@@ -97,7 +104,8 @@ def latest():
 
 
 class Roam:
-    def __init__(self, weights):
+    def __init__(self, weights, classic=False):
+        self.classic = classic
         cp = torch.load(weights, map_location="cpu", weights_only=True)
         self.step = cp["round"]
         cfg = cp["config"]
@@ -105,7 +113,7 @@ class Roam:
             raise ValueError("Select M5 weights with active FPM")
         self.device = "cuda:0"
         self.actor, body = load_policy(cp, self.device)
-        self.atlas = atlas = make_map()
+        self.atlas = atlas = make_map(classic)
         self.model = m = flat_model(terrain=atlas, ground_plane=False)
         m.opt.iterations = 20
         m.opt.ls_iterations = 50
@@ -220,8 +228,9 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--preview", type=Path)
     parser.add_argument("--verify-ui", action="store_true")
+    parser.add_argument("--classic", action="store_true")
     args = parser.parse_args()
-    sim = Roam(args.weights or latest())
+    sim = Roam(args.weights or latest(), args.classic)
     sim.warmup()
     if args.smoke:
         smoke(sim)

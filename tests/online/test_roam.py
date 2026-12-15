@@ -64,3 +64,26 @@ def test_interpolation_does_not_modify_physics():
     np.testing.assert_array_equal(d.qpos, saved)
     mj.mj_resetData(model, d)
     assert pose.sample(d, 0.5) is d
+
+
+def test_drag_right_and_up_turns_right_and_up():
+    from scripts.online.roam_view import orbit
+
+    assert orbit(0, -20, 40, -30) == (-10, -14)
+    assert orbit(0, -20, -40, 30) == (10, -26)
+    assert orbit(90, -80, 0, 200) == (90, -85)
+
+
+def test_hiking_boundaries_and_routes():
+    from scripts.online.hiking_park import hiking_tile
+
+    for tier in range(3):
+        for lane in range(6):
+            for part in hiking_tile(lane, tier):
+                assert np.all(part.top[:, :2] >= -1e-8)
+                assert np.all(part.top[:, :2] <= 8.000001)
+                assert part.top[:, 2].min() > part.bottom
+                assert np.all(np.ptp(part.top[:, :2], axis=0) > 0)
+        stairs = hiking_tile(1, tier)
+        assert stairs[2].top[0, 2] == (0.08, 0.16, 0.23)[tier]
+        np.testing.assert_allclose(np.ptp(stairs[2].top[:, 0]), 0.30)
