@@ -6,6 +6,6 @@ if (( $# < 1 || $# > 2 )) || [[ -z ${1:-} || ${1:-} == -* || ! ${2-8500} =~ ^[1-
   exit 2
 fi
 exec bash "$(dirname "$0")/run_closed_course.sh" train "$1" --rounds "${2-8500}" \
-  --tgi-cold --btp --seed 109 --eval-seed 111 --margin-weight 2 --touchdown-delay 5 \
+  --tgi-cold --btp --actor-batch 1792 --seed 109 --eval-seed 111 --margin-weight 2 --touchdown-delay 5 \
   --amp none --actor-compiler inductor --box-layout v2 --async-after 305 \
   --sensor-noise --support-replay --support-from 1515 --profile-phases

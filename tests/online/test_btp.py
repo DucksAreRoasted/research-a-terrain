@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from research_a.models.rollout import unpack
-from research_a.online.btp import BodyTrajectory, STEPS, WIDTH, labels, mirror_corridor
+from research_a.online.btp import STEPS, WIDTH, BodyTrajectory, labels, mirror_corridor
 from research_a.online.low_step import StepActor
 from research_a.online.replay import OnlineReplay
 
@@ -43,13 +43,13 @@ def test_physical_labels_across_ring_wrap():
 
 def test_residual_and_mirror():
     actor = StepActor(
-        dict(
-            normalize=True,
-            tgi_recipe=True,
-            tgi_feedback=True,
-            course_fused_actor=True,
-            btp=True,
-        )
+        {
+            "normalize": True,
+            "tgi_recipe": True,
+            "tgi_feedback": True,
+            "course_fused_actor": True,
+            "btp": True,
+        }
     )
     scan = torch.randn(3, 102 + WIDTH)
     body = scan[:, 102:]
@@ -127,6 +127,10 @@ def test_six_terrain_corridor_graph():
     def query():
         return sensor.features(state, refs, cmd)[0]
 
+    sensor.query(state, refs, cmd, offset=0)
+    stats = sensor.metrics()
+    for group in ("start", "physical", "imagined"):
+        assert 0 <= stats[f"btp_{group}_visible_fraction"] <= 1
     sensor.btp = None
     expected = query()
     sensor.btp = model
@@ -140,3 +144,43 @@ def test_six_terrain_corridor_graph():
     graph.replay()
     torch.testing.assert_close(got, query())
     torch.testing.assert_close(got[:, 103], cmd[:, 0] * 0.16)
+
+
+def test_eval_only_checkpoint(tmp_path):
+    from research_a.online.transfer import save_round
+    from scripts.online.evaluate_btp import load_policy
+
+    config = {
+        "normalize": True,
+        "tgi_recipe": True,
+        "tgi_feedback": True,
+        "course_fused_actor": True,
+        "btp": True,
+        "scan_source": "pstm",
+    }
+    actor = StepActor(config)
+    body = BodyTrajectory()
+    snapshot = {
+        "config": config,
+        "actor": actor.state_dict(),
+        "ema": actor.state_dict(),
+        "btp": body.state_dict(),
+        "run": {},
+        "progress": {},
+        "model": {},
+        "critic": {},
+        "fpm": {},
+        "fpm_active": True,
+        "fpm_round": 1,
+        "restart": {"replay": 1},
+    }
+    for step in (1, 2):
+        save_round(tmp_path, dict(snapshot, round=step), tiered=True, best=step == 1)
+    for name, step in (("latest", 2), ("best", 1), ("previous", 1)):
+        saved = torch.load(tmp_path / (name + ".pt"), weights_only=True)
+        assert (
+            saved["weights_only"] and saved["round"] == step and "restart" not in saved
+        )
+        restored, predictor = load_policy(saved, "cpu")
+        torch.testing.assert_close(restored.state_dict(), actor.state_dict())
+        torch.testing.assert_close(predictor.state_dict(), body.state_dict())

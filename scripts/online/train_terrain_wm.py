@@ -1201,6 +1201,8 @@ def main():
         args.transfer_stage, "train", args.train_rows, args.variants, box_layout=args.box_layout
     )
     if args.tgi_cold:
+        if args.btp:
+            run["checkpoint_policy"] = "evaluation-weights-only"
         run.update(architecture="Random G1 TGI imagination only", actor_history=1,
                    wm_objective="successor", replay_history=HISTORY)
     if args.from_scratch:
@@ -1741,7 +1743,7 @@ def main():
                         round=iteration, progress=progress,
                         continuous_state=env.curriculum.state_dict() if env.continuous else None,
                         restart=course_restart.snapshot(collector, fpm_trainer, generators,
-                                                        wm_updates, actor_updates) if env.continuous else None,
+                                                        wm_updates, actor_updates) if env.continuous and not args.btp else None,
                         course_sampler=dict(tiles=[name for name, _ in atlas.specs], count=env.curriculum.count,
                                             outcomes=env.curriculum.outcomes,
                                             **(dict(current=env.curriculum.current) if args.transfer_stage else {})) if tgi else None,

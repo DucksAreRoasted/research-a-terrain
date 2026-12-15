@@ -61,7 +61,12 @@ def save_round(directory, snapshot, *, best=False, tiered=False, final=False):
     if tiered:
         torch.save(research_weights(snapshot), tmp)
         tmp.replace(directory / f"weights_{step}.pt")
-    torch.save(snapshot, tmp)
+    # BTP is evaluation-only on disk. No replay or optimizer can be restored.
+    portable_only = tiered and snapshot["config"].get("btp")
+    if portable_only:
+        target = directory / f"weights_{step}.pt"
+    else:
+        torch.save(snapshot, tmp)
 
     def publish(source, alias):
         link = directory / f".{alias}.tmp"
@@ -73,7 +78,8 @@ def save_round(directory, snapshot, *, best=False, tiered=False, final=False):
     latest = directory / "latest.pt"
     if tiered and latest.exists():
         publish(latest, "previous")
-    tmp.replace(target)
+    if not portable_only:
+        tmp.replace(target)
     if target != latest:
         publish(target, "latest")
     if best:

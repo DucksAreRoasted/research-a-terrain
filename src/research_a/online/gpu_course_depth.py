@@ -156,6 +156,8 @@ class GpuCourseDepth:
         self.generation = 0
         # Device counters are incremented by graph replay as well as eager calls.
         self.groups = ("physical", "imagined", "start", "pre_event", "terminal")
+        if btp is not None:
+            self.groups += ("btp_physical", "btp_imagined", "btp_start", "btp_terminal")
         self.coverage = torch.zeros(
             len(self.groups), 2, device=device, dtype=torch.long
         )
@@ -336,6 +338,18 @@ class GpuCourseDepth:
         total = len(features) * self.probes
         valid = counts.sum()
         group = "physical" if physical else "terminal" if terminal else "imagined"
+        if self.btp is not None:
+            from research_a.online.btp import STEPS, TOKEN, WIDTH
+
+            seen = features[:, -WIDTH:].reshape(-1, len(STEPS), TOKEN)[..., 10:]
+            observed = seen.sum(dtype=torch.long)
+            b = self.coverage[self.groups.index("btp_" + group)]
+            b[0].add_(observed)
+            b[1].add_(seen.numel())
+            if group == "imagined" and offset == 0:
+                start = self.coverage[self.groups.index("btp_start")]
+                start[0].add_(observed)
+                start[1].add_(seen.numel())
         bucket = self.coverage[self.groups.index(group)]
         bucket[0].add_(valid)
         bucket[1].add_(total)
@@ -469,6 +483,9 @@ class GpuCourseDepth:
         for name, (valid, total) in zip(
             self.groups, self.coverage.tolist(), strict=True
         ):
+            if name.startswith("btp_"):
+                stats[name + "_visible_fraction"] = valid / total if total else None
+                continue
             stats[f"depth_{name}_queries"] = total // self.probes
             stats[f"depth_{name}_valid_fraction"] = valid / total if total else None
         return dict(
