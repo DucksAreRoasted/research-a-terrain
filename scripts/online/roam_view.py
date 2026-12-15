@@ -66,7 +66,7 @@ def blit(image, x, y):
 
 @lru_cache
 def keyboard():
-    im, d = panel(902, 52)
+    im, d = panel(946, 52)
     x = 20
     for key, desc in [
         ("W S", "前进 / 后退"),
@@ -76,7 +76,7 @@ def keyboard():
         ("R", "复位"),
         ("C", "镜头"),
         ("M", "地图"),
-        ("空格", "暂停"),
+        ("空格", "暂停 / 继续"),
     ]:
         width = int(d.textlength(key, font=font(15, True))) + 18
         d.rounded_rectangle((x, 12, x + width, 40), 5, fill="#28465b")
@@ -229,7 +229,7 @@ def hud(sim, w, h, show_map, keys, overview):
         msg = (
             "跌倒或出界    按 R 回到当前地形入口"
             if sim.fallen
-            else "按住 WASD 或 QE 移动    松开暂停"
+            else "按住 WASD 或 QE 移动    空格继续"
         )
         label(d, 190, 23, msg, 17, "#ffb783" if sim.fallen else TEXT, True, "mm")
         blit(im, (w - 380) // 2, 82)
@@ -298,6 +298,30 @@ def markings(scene):
             box(x, y, 0.78, 0.05, [0.79, 0.85, 0.87, 1])
 
 
+class DisplayPose:
+    """Interpolate completed 50 Hz steps without changing physics or sensors."""
+
+    def __init__(self, model):
+        self.model = model
+        self.data = mj.MjData(model)
+        self.previous = np.empty(model.nq)
+        self.delta = np.empty(model.nv)
+        self.last = None
+
+    def before_step(self, data):
+        self.previous[:] = data.qpos
+        self.last = data.time
+
+    def sample(self, data, fraction):
+        if self.last is None or data.time <= self.last:
+            return data
+        mj.mj_differentiatePos(self.model, self.delta, 1.0, self.previous, data.qpos)
+        self.data.qpos[:] = self.previous
+        mj.mj_integratePos(self.model, self.data.qpos, self.delta, fraction)
+        mj.mj_fwdPosition(self.model, self.data)
+        return self.data
+
+
 def run(sim, preview, verify=False):
     if not g.init():
         raise RuntimeError("OpenGL display unavailable")
@@ -312,6 +336,7 @@ def run(sim, preview, verify=False):
     g.make_context_current(win)
     g.swap_interval(0)
     m, d = sim.model, sim.data
+    poses = DisplayPose(m)
     style(m)
     ctx = mj.MjrContext(m, mj.mjtFontScale.mjFONTSCALE_100)
     if preview or verify:
@@ -344,8 +369,6 @@ def run(sim, preview, verify=False):
                 sim.paused = False
             elif action == g.RELEASE:
                 down.discard(chr(key))
-                if not down:
-                    sim.paused = True
             return
         if action in (g.PRESS, g.REPEAT) and key in (
             g.KEY_EQUAL,
@@ -372,7 +395,7 @@ def run(sim, preview, verify=False):
             ][mode]
         elif key == g.KEY_SPACE:
             down.clear()
-            sim.paused = True
+            sim.paused = not sim.paused
         elif key == g.KEY_R or g.KEY_0 <= key <= g.KEY_9:
             lane, tier = closest(*d.qpos[:2])
             if g.KEY_1 <= key <= g.KEY_6:
@@ -461,11 +484,19 @@ def run(sim, preview, verify=False):
         callback(win, g.KEY_M, 0, g.PRESS, 0)
         callback(win, g.KEY_W, 0, g.PRESS, 0)
         begin = before = time.perf_counter()
+        gaps = []
     try:
         while not g.window_should_close(win):
             g.poll_events()
+            if verify and frames in (20, 45, 70, 95):
+                callback(win, g.KEY_W, 0, g.RELEASE, 0)
+                assert not sim.paused
+            if verify and frames in (22, 47, 72, 97):
+                callback(win, g.KEY_W, 0, g.PRESS, 0)
             w, h = g.get_framebuffer_size(win)
             now = time.perf_counter()
+            if verify:
+                gaps.append(now - before)
             dt = min(0.10, now - before)
             before = now
             if min(w, h) <= 0:
@@ -473,14 +504,18 @@ def run(sim, preview, verify=False):
                 continue
             elapsed += dt
             while elapsed >= CONTROL_DT:
+                poses.before_step(d)
                 sim.advance(down)
                 elapsed -= CONTROL_DT
-            target = math.degrees(yaw_of(d.qpos)) + offset
+            view = (
+                d if sim.paused or sim.fallen else poses.sample(d, elapsed / CONTROL_DT)
+            )
+            target = math.degrees(yaw_of(view.qpos)) + offset
             cam.azimuth += ((target - cam.azimuth + 180) % 360 - 180) * (
                 1 - math.exp(-dt * 7)
             )
             direction = math.radians(cam.azimuth)
-            cam.lookat[:] = d.qpos[:3] + [
+            cam.lookat[:] = view.qpos[:3] + [
                 0.4 * math.cos(direction),
                 0.4 * math.sin(direction),
                 0.08,
@@ -490,7 +525,7 @@ def run(sim, preview, verify=False):
             )
             mj.mjv_updateScene(
                 m,
-                d,
+                view,
                 opt,
                 None,
                 overhead if overview else cam,
@@ -505,13 +540,24 @@ def run(sim, preview, verify=False):
             frames += 1
             if verify and frames == 120:
                 callback(win, g.KEY_W, 0, g.RELEASE, 0)
-                assert sim.paused and sim.distance > 0.05
+                assert not sim.paused and not down and sim.distance > 0.05
                 seconds = time.perf_counter() - begin
+                ticks = sim.tick
+                for _ in range(25):
+                    sim.advance(down)
+                assert sim.tick == ticks + 25 and not sim.command.any()
+                callback(win, g.KEY_SPACE, 0, g.PRESS, 0)
+                sim.advance(down)
+                assert sim.paused and sim.tick == ticks + 25
+                callback(win, g.KEY_SPACE, 0, g.PRESS, 0)
+                assert not sim.paused
                 print(
+                    "p95/max ms",
+                    np.percentile(gaps, [95, 100]) * 1000,
                     "frames/s",
                     frames / seconds,
                     "sim/wall",
-                    sim.data.time / seconds,
+                    (sim.data.time - 25 * CONTROL_DT) / seconds,
                     "distance",
                     sim.distance,
                     "fallen",

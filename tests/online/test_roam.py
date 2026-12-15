@@ -41,3 +41,26 @@ def test_overview_picking():
                     h / 2 + (WIDTH / 2 - x - 4) * scale,
                 )
                 assert overview_tile(*click, w, h) == (lane, level)
+
+
+def test_interpolation_does_not_modify_physics():
+    import mujoco as mj
+
+    from scripts.online.roam_view import DisplayPose
+
+    model = mj.MjModel.from_xml_string(
+        '<mujoco><worldbody><body><freejoint/><geom type="sphere" size=".1"/></body></worldbody></mujoco>'
+    )
+    pose = DisplayPose(model)
+    d = mj.MjData(model)
+    pose.before_step(d)
+    d.time = 0.02
+    d.qpos[0] = 1
+    d.qpos[3:7] = [0, 0, 0, 1]
+    saved = d.qpos.copy()
+    view = pose.sample(d, 0.5)
+    np.testing.assert_allclose(view.qpos[0], 0.5)
+    np.testing.assert_allclose(yaw_of(view.qpos), np.pi / 2)
+    np.testing.assert_array_equal(d.qpos, saved)
+    mj.mj_resetData(model, d)
+    assert pose.sample(d, 0.5) is d
