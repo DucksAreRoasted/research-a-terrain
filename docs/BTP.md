@@ -142,3 +142,22 @@ export MUJOCO_GL=egl PYTHONPATH=src:.:scripts/online
 python scripts/online/probe_m5_stair_retreat.py results/btp/memory/run/weights_6500.pt results/btp/memory/auto6500.json --autonomous --record results/btp/memory/auto6500.npz
 python scripts/online/render_m5_retreat.py results/btp/memory/auto6500.npz 12 42 84
 ```
+
+### M5 四秒记忆实测（2026-12-15）
+
+单次从零训练，训练种子 109，验证种子 111。第 8500 轮冻结权重后，六类验证总通过 105/120。碎石 19/20，楼梯 18/20，沟壑 18/20，梅花桩 10/20，交错箱体和坡地各 20/20。短退指令组走完全程 26/30，其中达到目标退速一半且走完全程的有 14 个。单独平地短退在保持阶段平均为 −0.185 m/s，目标为 −0.30 m/s。
+
+楼梯专项仅给前进指令时，120 个回合有 37 个受阻，16 个出现后移再承重，4 个再次跨过原级。单独加短退指令时，120 个回合有 33 个触发，20 个退足 10 cm，4 个停稳，3 个成功重试并保持到观察结束。两批触发集合不同。录像用当次 auto8500.npz 的样本 7、54、44，包含两次重新跨过和一次跌倒。仅凭退步不能确认策略在主动规划重试。
+
+[交互漫游](ROAM.md) 使用同一份权重。单次沿地块入口按住 W，速度设为 0.45 m/s，以 20 秒内纵向前进 7.8 米为准，18 个地块中有 15 个达标。进阶和挑战楼梯分别前进 7.40 米及 4.64 米，挑战梅花桩在前进 1.75 米后跌倒。该测试没有闭环航向纠偏，和上面的验证协议分开统计。
+
+#### L40 上的回放缓存
+
+```bash
+M5_CACHE_FRAMES=76 M5_SPEED_ONLY=1 bash scripts/online/run_m5_memory.sh speed 8700 run/weights_8500.pt
+python scripts/online/check_round_time.py speed/metrics.jsonl
+```
+
+使用原始权重及其同目录的 metrics.jsonl，重建回放和优化器并关闭周期评估。4096 环境，Actor 1792×32，世界模型 2048×8，Critic 5×4，FPM 4096×8。增加的是 GPU 上可重用的历史曝光槽位，HC 策略可见窗口保持 40 帧。测速目录与主训练隔离。此配置仅做过 200 轮速度验证，尚未验证 76 槽下周期评估的显存峰值及长训收敛。
+
+主训练 8401–8500 轮均值为 0.914 秒。76 槽测速 8601–8700 轮均值为 0.763 秒，中位数 0.762 秒，P95 为 0.792 秒，96 轮不超过 0.8 秒。测速累计缓存命中率 99.81%，无历史缺失，观察到显存使用 42068 MiB。两个窗口的回放和物理状态不同，耗时差不能完全归因于缓存。
