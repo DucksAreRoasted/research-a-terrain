@@ -42,14 +42,15 @@ def course_specs(split, rows, variants=1):
                 yield f"{split}_r{row:02d}_c{col:02d}", patch_config(split, row, col)
 
 
-def stage_specs(stage, split, rows, variants=1, *, box_layout="v1"):
+def stage_specs(stage, split, rows, variants=1, *, box_layout="v1", m5=False):
     kinds = {"B": ("random_rough", "stairs", "slopes_ridges"), "C": ("stairs", "gaps")}
     for name, cfg in course_specs(split, rows, variants):
         if stage in kinds:
             if cfg.kind in kinds[stage]:
                 yield stage + "_" + name, replace(cfg, profile="transfer_" + stage)
         elif stage in (None, "D") and cfg.kind == "random_boxes" and box_layout == "v2":
-            yield name + "_boxes_v2", replace(cfg, profile="random_boxes_v2")
+            profile = "m5_chicane" if m5 else "random_boxes_v2"
+            yield name + ("_m5" if m5 else "_boxes_v2"), replace(cfg, profile=profile)
         else:
             yield name, cfg
 
@@ -337,6 +338,10 @@ class TerrainG1(FlatG1):
         if self.continuous and config.get("tgi_cold"):
             from research_a.online.tgi_cold import ColdStarts
             self.cold = ColdStarts(n, self.device)
+        self.route = None
+        if config.get("btp_routes"):
+            from research_a.online.btp_routes import WIDTH, M5_WIDTH
+            self.route = self.qpos.new_zeros(n, M5_WIDTH if config.get("m5") else WIDTH)
         self.vary_commands = config.get("vary_commands", True)
         if self.continuous:
             if self.unified_c:
@@ -405,6 +410,13 @@ class TerrainG1(FlatG1):
                 self.qvel[rows, :2] = .02*jitter
                 if self.cold is not None:
                     self.cold.reset(rows, self.draw[1][rows] == 0, self.qvel, self.rng)
+                if self.route is not None:
+                    from research_a.online import btp_routes
+                    enabled = (self.draw[1][rows] > 0) | self.cold.explore[rows]
+                    # Local starts have been collision-checked at zero yaw.
+                    btp_routes.reset(self, rows, self.curriculum.current[self.draw[0][rows]], enabled)
+                    self.qpos[rows, 3] = torch.where(local, 1., self.qpos[rows, 3])
+                    self.qpos[rows, 6] = torch.where(local, 0., self.qpos[rows, 6])
                 if self.recovery_starts is not None:
                     self.recovery_starts.reset(self, ids)
                 return
@@ -453,6 +465,10 @@ class TerrainG1(FlatG1):
             self.qpos[rows, 6] = half_yaw.sin()
         self.qpos[rows, :3] += start
         self.qvel[rows, :2] = 0.02 * (random[:, :2] - 0.5)
+        if self.route is not None:
+            from research_a.online import btp_routes
+            stage = torch.full_like(self.steps[rows], 8)
+            btp_routes.reset(self, rows, stage, torch.ones_like(stage, dtype=torch.bool))
 
     @torch.no_grad()
     def step(self, actions):

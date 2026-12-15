@@ -38,21 +38,27 @@ class BodyTrajectory(nn.Module):
         return base[:, None] * self.time[:, None] + residual
 
     @torch.no_grad()
-    def corridor(self, state, cmd, surfaces, refs):
+    def corridor(self, state, cmd, surfaces, refs, *, inputs=None, heading_xy=None, ages=None):
         pos, rot = state[:2]
-        traj = self(foothold_input(state, cmd), cmd)
+        traj = self(foothold_input(state, cmd) if inputs is None else inputs, cmd)
         yaw = traj[..., 3]
         normal = torch.stack((-yaw.sin(), yaw.cos()), -1)
         local = traj[:, :, None, :2] + normal[:, :, None] * self.lateral[:, None]
-        xy = pos[:, None, :2] + local.flatten(1, 2) @ heading(rot)[:, :2, :2].mT
-        z, _ = surfaces.read(refs, xy.contiguous())
+        if heading_xy is None:
+            heading_xy = heading(rot)[:, :2, :2]
+        xy = pos[:, None, :2] + local.flatten(1, 2) @ heading_xy.mT
+        z, source = surfaces.read(refs, xy.contiguous())
         z = z.view(len(pos), len(STEPS), -1)
         seen = z.isfinite()
         # Relative clearance, not an absolute world-height channel. Mask unknown cells.
         gap = pos[:, None, 2:3] + traj[:, :, 2:3] - z
         feature = torch.where(seen, ((gap - 0.75) * 5).clamp(-4, 4), 0.0)
         time = self.time[None, :, None].expand(len(pos), -1, 1)
-        return torch.cat((time, traj, feature, seen.float()), -1).flatten(1)
+        confidence = seen.float()
+        if ages is not None:
+            from research_a.online.gpu_course_depth import memory_confidence
+            confidence = memory_confidence(source, ages).view_as(z)
+        return torch.cat((time, traj, feature, confidence), -1).flatten(1)
 
 
 def mirror_corridor(scan):

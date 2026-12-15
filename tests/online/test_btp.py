@@ -184,3 +184,90 @@ def test_eval_only_checkpoint(tmp_path):
         restored, predictor = load_policy(saved, "cpu")
         torch.testing.assert_close(restored.state_dict(), actor.state_dict())
         torch.testing.assert_close(predictor.state_dict(), body.state_dict())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_packed_btp_index_preserves_noisy_history_and_source():
+    from research_a.online.gpu_course_depth import GpuCourseDepth
+    from research_a.online.terrain_course import TerrainCourse, course_specs
+
+    atlas = TerrainCourse(course_specs("validation", [4]))
+    device = "cuda:0"
+    body = BodyTrajectory().to(device)
+    sensors = [
+        GpuCourseDepth(atlas, 6, device, query_layout="tgi", fpm_online=True,
+                       forward_stride=2, btp=body, depth_bins=bins, cache_frames=15)
+        for bins in (12, None)
+    ]
+    assert sensors[1].surfaces.frames.bins == 72
+    sensors[1].predictor.load_state_dict(sensors[0].predictor.state_dict())
+    rows = torch.arange(6, device=device)
+    for sensor in sensors:
+        sensor.enable_noise(6, 109)
+        sensor.fpm_active.fill_(True)
+    raw = torch.zeros(6, 71, device=device)
+    raw[:, 3] = 1
+    origin = raw.new_tensor(atlas.origins)
+    cmd = raw.new_tensor([0.95, 0, 0]).expand(6, -1)
+    for tick in range(0, 91, 5):
+        raw[:, :3] = origin + raw.new_tensor([1.1 + 0.019 * tick, 4, 0.78])
+        scans = [s.observe(raw, rows * 0 + tick, rows * 0, tick, command=cmd)
+                 for s in sensors]
+        torch.testing.assert_close(*scans, atol=0, rtol=0)
+    refs = (rows[:, None] * 15 + (18 - sensors[0].lag) % 15).int()
+    rng = torch.Generator(device=device).manual_seed(109)
+    xy = torch.rand((6, 1024, 2), generator=rng, device=device)
+    xy = raw[:, None, :2] + xy * 2 - 1
+    old, new = [s.surfaces.read(refs, xy, report_veto=True) for s in sensors]
+    assert old[0].isfinite().any() and old[0].isnan().any()
+    torch.testing.assert_close(new, old, equal_nan=True, atol=0, rtol=0)
+
+
+def test_confidence_memory_decay():
+    from research_a.online.gpu_course_depth import memory_confidence
+    ages = torch.tensor([[0, 74, 75, 100, 150, 199, 200]])
+    sources = torch.tensor([[0, 1, 2, 3, 4, 5, 6, -1, -2]])
+    torch.testing.assert_close(memory_confidence(sources, ages),
+                               torch.tensor([[1., 1., 1., .8, .4, .008, 0., 0., 0.]]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_confidence_memory_replay_reset_and_graph():
+    from types import SimpleNamespace
+    from research_a.online.gpu_course_depth import FixedImaginedDepth, GpuCourseDepth
+    from research_a.online.terrain_course import TerrainCourse, course_specs
+
+    atlas = TerrainCourse([next(course_specs("validation", [1]))])
+    sensor = GpuCourseDepth(atlas, 2, "cuda:0", actor_batch=2, cache_frames=40,
+                            query_layout="tgi", fpm_online=True, mark_unknown=True,
+                            representation="HC", btp=BodyTrajectory().cuda())
+    raw = torch.zeros(2, 71, device="cuda")
+    raw[:, 1:4] = raw.new_tensor([4., .78, 1.])
+    rows = torch.arange(2, device="cuda")
+    cmd = raw.new_tensor([[.5, 0., 0.]]).repeat(2,1)
+    for tick in range(0, 241, 5):
+        raw[:,0] = .4 + min(tick, 140)*.01
+        ep = rows * int(tick >= 200)
+        step = tick - ep*200
+        details = {}
+        scan = sensor.observe(raw, step, ep, tick, command=cmd, details=details)
+        if tick == 200:
+            assert scan.shape == (2, 275)
+            assert (details["stamps"][0] == 0).sum() == 0
+            assert (details["stamps"][1] >= 0).sum() == 1
+            confidence = details["confidence"]
+            assert ((confidence[0] > 0) & (confidence[0] < 1)).any()
+            assert not ((confidence[1] > 0) & (confidence[1] < 1)).any()
+            replay = SimpleNamespace(capacity=1, data={"episode":ep[None], "step":step[None]})
+            expected = scan.clone()
+            past = raw.clone()
+    batch = {"env": rows, "start": torch.full_like(rows, 200)}
+    branch = sensor.branch(replay, batch, pending_steps=3)
+    assert sensor.rebuilt_exposures > 0
+    fixed = FixedImaginedDepth(sensor, branch.refs.clone(), branch.stamps.clone(),
+                               branch.start, branch.steps, branch.scratch, rows)
+    state = unpack(past)
+    torch.testing.assert_close(branch(state,cmd), expected)
+    torch.testing.assert_close(fixed(state,cmd), expected)
+    for _ in range(32):
+        torch.testing.assert_close(branch(state,cmd), fixed(state,cmd))

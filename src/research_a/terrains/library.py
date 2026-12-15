@@ -130,6 +130,15 @@ def generate_patch(cfg):
                 )
     elif cfg.kind == "random_boxes":
         parts.append(slab(start, end, 0, width))
+        if cfg.profile == "m5_chicane":
+            # Cross a raised block or shift into a clear 0.64 m opening.
+            side = rng.choice([-1, 1])
+            for i, x in enumerate(np.linspace(start + .5, end - .5, 4)):
+                center = 4 + side * (-1)**i * rng.uniform(.34, .44)
+                height = .035 + .11 * d
+                for lo, hi in [(1.8, center - .32), (center + .32, 6.2)]:
+                    parts.append(slab(x - .16, x + .16, lo, hi, height))
+            return parts, SPAWN.copy()
         for a in np.linspace(start, end, 9)[:-1]:
             for y in np.arange(0.5, width, 1.0):
                 if rng.random() < 0.32:

@@ -44,7 +44,7 @@ def scaled_patch(cfg):
         for part in parts[2:]:
             xy = part.top[:, :2]
             xy += np.sign(xy - xy.mean(0)) * expand
-    elif cfg.kind == "random_boxes":
+    elif cfg.kind == "random_boxes" and profile != "m5_chicane":
         # A seeded nested subset adds obstacles without moving existing ones.
         boxes = parts[3:]
         order = np.random.default_rng(cfg.seed).permutation(len(boxes))

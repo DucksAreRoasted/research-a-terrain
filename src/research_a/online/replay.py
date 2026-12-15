@@ -170,7 +170,7 @@ class OnlineReplay:
         if starts_only:
             out = {
                 k: self.data[k][slots, rows]
-                for k in ("state", "previous", "contact", "command")
+                for k in ("state", "previous", "contact", "command", "route")
                 if k in self.data
             }
         else:

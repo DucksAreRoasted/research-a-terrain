@@ -16,6 +16,7 @@ import torch
 from torch import nn
 
 from research_a.models.rollout import heading, unpack
+from research_a.online import btp_routes
 from research_a.online.collector import Collector, proprioception
 from research_a.online.course_depth import CourseDepth
 from research_a.online.course_reward import TerrainReward, touchdown_event
@@ -118,6 +119,8 @@ def imagined_step(
     contact = prediction[:, 70:72].sigmoid()
     reward, missing = geo.reward.score(following, command, contact, target, previous, force,
                                        prior_age=prior_age)
+    if getattr(geo, "work_weight", 0.0):
+        reward = reward - geo.work_weight * geo.work(state, following, target) / geo.work.weight
     if actor.recipe:
         survival = 1 - geo.reward.termination(following, soft=True)
         if actor.rising_edge:
@@ -160,6 +163,7 @@ def imagined_loss(
     depth=None,
     step=imagined_step,
     tri_trace=None,
+    depth_events=None,
 ):
     state = unpack(batch["state"][:, 0])
     previous = batch["previous"][:, 0]
@@ -176,12 +180,24 @@ def imagined_loss(
     value_contact = before
     before_event = torch.ones_like(before[:, 0], dtype=torch.bool)
     gpu_depth = isinstance(depth, (GpuImaginedDepth, FixedImaginedDepth))
-    for _ in range(horizon):
+    route = batch["route"][:, 0] if "route" in batch else None
+    if route is not None:
+        moving = command.ne(0).any(1, keepdim=True)
+        if route.shape[1] == btp_routes.M5_WIDTH:
+            moving = torch.ones_like(moving)
+    for t in range(horizon):
+        if route is not None:
+            prior_state = state
+            command = torch.where(moving, btp_routes.command(state, route, t), 0.).detach()
         terrain = None
+        if depth_events:
+            depth_events[t][0].record()
         if gpu_depth:
             terrain = depth(state, command, before_event=before_event)
         elif depth is not None:
             terrain = depth(state)
+        if depth_events:
+            depth_events[t][1].record()
         noise = torch.randn(
             (len(history), 29), device=history.device, dtype=history.dtype
         )
@@ -214,8 +230,14 @@ def imagined_loss(
         log_probs.extend(likelihood)
         values.append(value)
         recorded.append(features.detach())
+        if route is not None:
+            reward = reward + btp_routes.route_adjustment(prior_state, state, command, route, t)
         rewards.append(reward)
         alive.append(survival)
+        # BTP encodes only the last proprioceptive frame. Avoid concatenating
+        # four unused history frames across the whole horizon for the mirror loss.
+        if getattr(actor, "btp_head", None) is not None and actor.single_frame:
+            inputs = inputs[0][:, -1:], inputs[1][:, -1:], inputs[2]
         symmetry.append((*inputs, terrain.detach()))
         events.append(touchdown_event(before, contact, missing))
         before_event = before_event & ~events[-1]
@@ -224,6 +246,8 @@ def imagined_loss(
         if age is not None:
             age = torch.where(before >= .5, age + 1, 0)
 
+    if route is not None:
+        command = torch.where(moving, btp_routes.command(state, route, horizon), 0.).detach()
     if actor.tgi_feedback:
         final_features = geo.reward.critic_features(state, value_contact, geo.command(state) if command is None else command)
     else:
@@ -247,14 +271,14 @@ def imagined_loss(
     ids = torch.randint(len(h), (min(len(h), 4096),), device=h.device)
     h, mask, cmd, terrain = h[ids], mask[ids], cmd[ids], terrain[ids]
     if actor.tgi_feedback:
-        local = terrain[:, :102] if getattr(actor, "btp_head", None) is not None else terrain
+        local = terrain[:, :actor.scan_width] if getattr(actor, "btp_head", None) is not None else terrain
         feet = local.reshape(len(terrain), 2, -1).flip(1)
         centers = torch.stack((feet[..., 0], -feet[..., 1]), -1)
         patches = feet[..., 2:].reshape(len(feet), 2, -1, 7, 7).flip(-1).flatten(2)
         flipped = torch.cat((centers, patches), -1).flatten(1)
         if getattr(actor, "btp_head", None) is not None:
             from research_a.online.btp import mirror_corridor
-            flipped = torch.cat((flipped, mirror_corridor(terrain[:, 102:])), 1)
+            flipped = torch.cat((flipped, mirror_corridor(terrain[:, actor.scan_width:])), 1)
     else:
         flipped = terrain.reshape(-1, 2, 7, 5).flip(-1).flatten(1)
     original = actor.mean(h, mask, cmd, terrain)
@@ -277,7 +301,7 @@ class CourseActorGraph:
         self.warmups = 0
         self.batch = {
             key: torch.empty_like(batch[key])
-            for key in ("state", "previous", "history", "history_mask", "contact", "command", "imagination_command") if key in batch
+            for key in ("state", "previous", "history", "history_mask", "contact", "command", "imagination_command", "route") if key in batch
         }
         self.prefix = {
             key: torch.empty_like(getattr(depth, key))
@@ -305,7 +329,11 @@ class CourseActorGraph:
             if edited_rollout is not None:
                 return (*edited_rollout(self.batch, fixed), fixed.exposures)
             result = policy.loss(self.batch, self.horizon, fixed)
+            if policy.timing:
+                policy.timing[1].record()
             result[0].backward()
+            if policy.timing:
+                policy.timing[2].record()
             return (*result, fixed.exposures)
 
         current = torch.cuda.current_stream(self.stream.device)
@@ -365,7 +393,13 @@ class Imagination:
         self.actor_opts = () if getattr(actor, "gated", False) else tgi_optimizers(actor, "actor", args.actor_lr)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=args.critic_lr)
         self.critic_epochs = args.critic_epochs
+        self.use_critic_graph = getattr(args, "critic_graph", False)
+        self.critic_graph = None
         self.check_graph = getattr(args, "check_graph", False)
+        # External events are replayed by CUDA Graph, including the backward boundary.
+        self.timing = ([torch.cuda.Event(enable_timing=True, external=True) for _ in range(5)]
+                       if getattr(args, "profile_policy", False) else None)
+        self.depth_events = []
         self.actor_backend = args.actor_backend
         compiler = getattr(args, "actor_compiler", "inductor")
         # Match eager CUDA RNG for IMU noise and preserve autocast rounding.
@@ -424,6 +458,11 @@ class Imagination:
         return loss, grads, trace, graph.graph is not None
 
     def loss(self, batch, horizon, depth):
+        if self.timing and len(self.depth_events) != horizon:
+            self.depth_events = [
+                [torch.cuda.Event(enable_timing=True, external=True) for _ in range(2)]
+                for _ in range(horizon)
+            ]
         return imagined_loss(
             self.actor,
             self.critic,
@@ -435,9 +474,12 @@ class Imagination:
             horizon,
             depth,
             self.actor_step,
+            depth_events=self.depth_events,
         )
 
     def update(self, batch, horizon, depth=None, *, tri=None, pair=None, tri_weight=0.):
+        if self.timing:
+            self.timing[0].record()
         tri_stats = {"tri_pairs": 0} if tri is not None else {}
         if self.actor_backend == "cuda-graph" and (
             self.graph is None or self.graph.horizon != horizon
@@ -451,6 +493,8 @@ class Imagination:
         with frozen(self.wm), frozen(self.critic):
             if self.graph is None:
                 loss, features, labels, event_rate = self.loss(batch, horizon, depth)
+                if self.timing:
+                    self.timing[1].record()
             else:
                 check = self.check_graph and self.graph.graph is not None
                 if check:
@@ -491,6 +535,8 @@ class Imagination:
                 raise FloatingPointError("Nonfinite course imagination")
             if self.graph is None:
                 loss.backward()
+                if self.timing:
+                    self.timing[2].record()
             if pair is not None:
                 # The captured original backward has completed. Add both edited
                 # branches before clipping and take exactly one optimizer step.
@@ -517,26 +563,44 @@ class Imagination:
                 strict=True,
             ):
                 average.lerp_(param, 0.005)
+        if self.timing:
+            self.timing[3].record()
         if self.actor.recipe:
             for dest, source in zip(self.ema.buffers(), self.actor.buffers(), strict=True):
                 dest.copy_(source)
             self.critic[0].update(features)
             features = features[:len(labels)]
-        for _ in range(self.critic_epochs):
-            order = torch.randperm(len(labels), device=labels.device)
-            for ids in order.chunk(4):
-                self.critic_opt.zero_grad(set_to_none=True)
-                value_loss = (
-                    (self.critic(features[ids]).squeeze(-1) - labels[ids])
-                    .square()
-                    .mean()
-                )
-                value_loss.backward()
-                nn.utils.clip_grad_norm_(
-                    self.critic.parameters(), 1.0, error_if_nonfinite=True
-                )
-                self.critic_opt.step()
+        if self.use_critic_graph and labels.is_cuda and len(labels) % 4 == 0:
+            from research_a.online.critic_graph import CriticGraph
+            if self.critic_graph is None or self.critic_graph.features.shape != features.shape:
+                self.critic_graph = CriticGraph(features, labels)
+            value_loss = self.critic_graph.update(
+                self.critic, self.critic_opt, features, labels, self.critic_epochs
+            )
+        else:
+            for _ in range(self.critic_epochs):
+                order = torch.randperm(len(labels), device=labels.device)
+                for ids in order.chunk(4):
+                    self.critic_opt.zero_grad(set_to_none=True)
+                    value_loss = (
+                        (self.critic(features[ids]).squeeze(-1) - labels[ids])
+                        .square()
+                        .mean()
+                    )
+                    value_loss.backward()
+                    nn.utils.clip_grad_norm_(
+                        self.critic.parameters(), 1.0, error_if_nonfinite=True
+                    )
+                    self.critic_opt.step()
+        times = {}
+        if self.timing:
+            self.timing[4].record()
+            self.timing[4].synchronize()
+            times["actor_depth_ms"] = sum(a.elapsed_time(b) for a, b in self.depth_events)
+            for i, phase in enumerate(("actor_forward", "actor_backward", "actor_update", "critic_update")):
+                times[phase + "_ms"] = self.timing[i].elapsed_time(self.timing[i+1])
         return {
+            **times,
             "touchdown_event_fraction": event_rate.item(),
             **tri_stats,
             "actor_loss": loss.item(),
@@ -562,6 +626,7 @@ def evaluate(
     fpm_online=False,
     fpm_active=True,
     btp=None,
+    m5_trace=None,
 ):
     if bool(config.get("btp")) != (btp is not None):
         raise ValueError("BTP evaluation requires the corresponding predictor")
@@ -571,7 +636,7 @@ def evaluate(
     for row in rows:
         specs = stage_specs(
             config.get("transfer_stage"), "validation", [row],
-            box_layout=config.get("box_layout", "v1"),
+            box_layout=config.get("box_layout", "v1"), m5=config.get("m5", False),
         )
         atlas = TerrainCourse(specs, pit_floor=config.get("pit_floor", False))
         e = TerrainG1(
@@ -609,6 +674,18 @@ def evaluate(
         speed_error = torch.zeros_like(coverage)
         end_x = far.clone()
         episode_return = torch.zeros_like(coverage)
+        if getattr(e, "route", None) is not None:
+            meter = btp_routes.WorkMeter(e)
+            e.contact_observer = meter
+            work = btp_routes.MechanicalWork(e.model, e.joints)
+            joules = torch.zeros_like(coverage)
+            outside = torch.zeros_like(coverage)
+            start_x = far.clone()
+            parked = e.qpos.clone()
+            tracked = torch.zeros_like(duration)
+            errors = torch.zeros_like(e.qpos[:, :3])
+            achieved = torch.zeros_like(errors)
+            requested = torch.zeros_like(errors)
         for tick in range(max_steps):
             raw = e.state()
             state = unpack(raw)
@@ -618,12 +695,16 @@ def evaluate(
                 1,
             )
             mask = e.steps[:, None] >= lag
+            if getattr(e, "route", None) is not None:
+                route = btp_routes.snapshot(e)
+                command = btp_routes.command(state, route)
+            else:
+                command = geo.command(state)
             terrain = (
-                sensor.observe(raw, e.steps, e.episode, tick)
+                sensor.observe(raw, e.steps, e.episode, tick, **({"command": command} if getattr(e, "route", None) is not None else {}))
                 if sensor is not None
                 else None
             )
-            command = geo.command(state)
             if terrain is None:
                 terrain = geo.actor_features(state)
             mean = actor.mean(history, mask, command, terrain)
@@ -631,7 +712,27 @@ def evaluate(
                 actor.transform(mean).clamp(-10, 10)
             )
             duration += active.long()
-            speed_error += torch.where(active, (following[:, 36] - geo.nominal[0]).abs(), 0.)
+            if getattr(e, "route", None) is not None:
+                _, lateral, speed, _ = btp_routes.path(following[:, :3], route, 1)
+                if config.get("m5"):
+                    mix, goal = btp_routes.maneuver(route)
+                    use = active & ((mix >= .9999) | (route[:, 9] == 0))
+                    nxt = unpack(following)
+                    body = (nxt[1].mT @ nxt[3].unsqueeze(2)).squeeze(2)
+                    velocity = torch.cat((body[:, :2], nxt[4][:, 2:3]), 1)
+                    if m5_trace is not None:
+                        m5_trace(row, following[:, :2] - e.origins[:, :2], command,
+                                 velocity, active, mix)
+                    tracked += use.long()
+                    errors += (velocity-command).abs() * use[:, None]
+                    requested += command.abs() * use[:, None]
+                    achieved += velocity * command.sign() * use[:, None]
+                    speed = torch.where(mix > 0, (state[1] @ torch.cat((command[:, :2], command[:, :1]*0), 1).unsqueeze(2))[:, 0, 0], speed)
+                joules += meter.joules * active
+                outside += lateral.abs() * active
+            else:
+                speed = geo.nominal[0]
+            speed_error += torch.where(active, (following[:, 36] - speed).abs(), 0.)
             end_x = torch.where(active, following[:, 0] - e.origins[:, 0], end_x)
             success |= active & e.passed
             fall |= active & e.fallen
@@ -660,6 +761,11 @@ def evaluate(
             edge += (struck & (sole < 0.75)).sum(1)
             coverage += (sole * struck).sum(1)
             active &= ~(failed | terminal)
+            if getattr(e, "route", None) is not None:
+                # Faster worlds may finish seconds before the rest of the batch.
+                e.qpos.copy_(torch.where(active[:,None], e.qpos, parked))
+                e.qvel.mul_(active[:,None])
+                e.ctrl.copy_(torch.where(active[:,None], e.ctrl, e.joints.controls(e.joints.default)))
             if not active.any():
                 break
         for i in range(e.num_envs):
@@ -667,6 +773,15 @@ def evaluate(
             outcomes.append(
                 dict(
                     **({"tgi_return": float(episode_return[i])} if reward_fn is not None else {}),
+                    **(dict(mechanical_work_j=float(joules[i]),
+                            cot=float(joules[i] / (work.weight * (end_x[i]-start_x[i]))) if success[i] else None,
+                            mean_outside_m=float(outside[i] / duration[i].clamp_min(1)))
+                       if getattr(e, "route", None) is not None else {}),
+                    **(dict(task=btp_routes.MODES[int(route[i,9])], tracked_steps=int(tracked[i]),
+                            body_mae=(errors[i]/tracked[i].clamp_min(1)).tolist(),
+                            target_abs=(requested[i]/tracked[i].clamp_min(1)).tolist(),
+                            signed_response=(achieved[i]/tracked[i].clamp_min(1)).tolist())
+                       if config.get("m5") else {}),
                     patch=patch_id,
                     kind=cfg.kind,
                     difficulty=cfg.difficulty,
@@ -780,6 +895,8 @@ def parse_training_args(argv=None):
     parser.add_argument("--diagnose-wm", action="store_true",
                         help="On a failed update save its input and retry backward eagerly for diagnosis, then stop")
     parser.add_argument("--profile-phases", action="store_true")
+    parser.add_argument("--profile-policy", action="store_true")
+    parser.add_argument("--critic-graph", action="store_true")
     parser.add_argument(
         "--actor-observation", choices=("truth", "pstm")
     )
@@ -800,7 +917,7 @@ def parse_training_args(argv=None):
     parser.add_argument("--recovery-starts", help="Fork a continuous checkpoint with its own recorded flat transfer states at local resets")
     parser.add_argument("--imag-noise", type=float, help="Gaussian action standard deviation inside model rollouts; explicit values can fork a resumed run")
     parser.add_argument("--lr-coef", type=float, default=.1)
-    parser.add_argument("--representation", choices=("H", "HV", "HVA"), default="H")
+    parser.add_argument("--representation", choices=("H", "HC", "HV", "HVA"), default="H")
     parser.add_argument("--scan-source", choices=("truth", "pstm"))
     parser.add_argument("--freeze-imagined-depth", action="store_true",
                         help="Stop new imagined exposures while retaining expiry and moving queries")
@@ -827,6 +944,10 @@ def parse_training_args(argv=None):
     parser.add_argument("--imag-weight", type=float, default=.1)
     parser.add_argument("--max-kl", type=float, default=.05)
     parser.add_argument("--btp", action="store_true", help="Fresh TGI run with body trajectory and FPM windows")
+    parser.add_argument("--m5", action="store_true")
+    parser.add_argument("--btp-routes", action="store_true", help="Vary heading and speed with route-conditioned imagination")
+    parser.add_argument("--work-weight", type=float, default=0., help="Penalty per joule divided by body weight")
+    parser.add_argument("--btp-warm-weights", help="Continue active BTP weights with new optimizers and replay")
     preset = parser.parse_known_args(argv)[0]
     if preset.tgi_cold and not preset.resume:
         parser.set_defaults(from_scratch=True, imag_noise=.2, wm_contact="g1",
@@ -841,10 +962,20 @@ def parse_training_args(argv=None):
             parser.set_defaults(landing_backend="batched",
                                 wm_backend="compile" if preset.compile_wm else "cuda-graph")
     args = parser.parse_args(argv)
+    if args.representation == "HC" and (not args.m5 or args.depth_cache_frames < 40):
+        parser.error("HC requires --m5 and at least 40 depth cache frames")
+    if args.m5 and not args.btp_routes:
+        parser.error("--m5 requires --btp-routes")
+    if args.btp_routes and (not args.btp or args.tri_weight):
+        parser.error("--btp-routes requires BTP with unedited physical replay")
+    if not 0 <= args.work_weight < math.inf or (args.work_weight and not args.btp_routes):
+        parser.error("--work-weight needs --btp-routes and a finite nonnegative value")
+    if args.btp_warm_weights and (not args.btp or args.benchmark_only):
+        parser.error("--btp-warm-weights needs a BTP training run")
     if args.btp and (not args.tgi_cold or args.resume or args.checkpoint is not None
-                     or args.recovery_starts or args.fpm_weights or args.representation != "H"
+                     or args.recovery_starts or args.fpm_weights or args.representation not in ("H", "HC")
                      or args.scan_source not in (None, "pstm") or args.freeze_imagined_depth):
-        parser.error("--btp requires fresh --tgi-cold training with live H-only PSTM and no imported weights")
+        parser.error("--btp requires fresh --tgi-cold training with live H or HC PSTM and no imported weights")
     if args.unified_c and not args.resume:
         args.from_scratch = True
     continuous = args.from_scratch or args.resume
@@ -1153,6 +1284,8 @@ def main():
         parser.error("Representation ablations require the unified from-scratch camera actor")
     if args.btp:
         config["btp"] = True
+        if args.btp_routes:
+            config.update(m5=args.m5, btp_routes=True, work_weight=args.work_weight)
     config["representation"] = args.representation
     config["rising_edge"] = args.rising_edge
     config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay,
@@ -1198,7 +1331,7 @@ def main():
         "finish_m": FINISH,
     }
     specs = stage_specs(
-        args.transfer_stage, "train", args.train_rows, args.variants, box_layout=args.box_layout
+        args.transfer_stage, "train", args.train_rows, args.variants, box_layout=args.box_layout, m5=args.m5
     )
     if args.tgi_cold:
         if args.btp:
@@ -1234,6 +1367,16 @@ def main():
     run["training_source_sha256"] = digest.hexdigest()
     run["overlap_phase"] = "policy" if args.async_collect else None
     run["replay_geometry"] = atlas.replay_geometry()
+    warm = None
+    prior_transitions = 0
+    if args.btp_warm_weights:
+        from research_a.online import btp_warm
+        warm, prior = btp_warm.read_weights(args.btp_warm_weights, run)
+        first_round = warm["round"] + 1
+        prior_transitions = prior["transitions"]
+        run.update(first_round=first_round, source_course_round=warm["round"],
+                   architecture="BTP weight continuation with fresh replay and optimizers",
+                   checkpoint_sha256=hashlib.sha256(Path(args.btp_warm_weights).read_bytes()).hexdigest())
     if restart is not None and restart["run"]["replay_geometry"] != run["replay_geometry"]:
         parser.error("Resume requires the original scene and calibration")
     (args.output / "config.json").write_text(json.dumps(run, indent=2) + "\n")
@@ -1248,6 +1391,8 @@ def main():
     print(json.dumps(dict(physics_step_graph=env.sim.step_graph is not None,
                           wm_backend=args.wm_backend, actor_backend=args.actor_backend,
                           actor_compiler=args.actor_compiler, amp=args.amp)), flush=True)
+    if warm is not None:
+        btp_warm.restore_course(env, prior)
     if tgi and checkpoint.get("course_sampler") is not None:
         saved = checkpoint["course_sampler"]
         same_floor = checkpoint["config"].get("pit_floor", False) == args.pit_floor
@@ -1269,6 +1414,9 @@ def main():
     geo.reward.margin_weight = args.margin_weight
     geo.reward.touchdown_delay = args.touchdown_delay
     geo.reward.recovery_weight = args.recovery_weight
+    if args.btp_routes:
+        geo.work_weight = args.work_weight
+        geo.work = btp_routes.MechanicalWork(env.model, env.joints)
     if args.from_scratch:
         config.update(course_fused_actor=True, course_legacy_skip=False)
         actor = StepActor(config).to(env.device)
@@ -1386,7 +1534,9 @@ def main():
     fpm_offset = checkpoint["fpm_round"] if source_online and not args.fpm_weights else 0
     if fpm_trainer and source_online and not args.fpm_weights:
         fpm_trainer.optimizer.load_state_dict(checkpoint["fpm_optimizer"])
-    fpm_active = not args.unified_c and (args.fpm_bootstrap == 0 or fpm_offset > args.fpm_bootstrap)
+    if warm is not None:
+        btp_warm.restore_networks(warm, model, policy, depth)
+    fpm_active = warm is not None or not args.unified_c and (args.fpm_bootstrap == 0 or fpm_offset > args.fpm_bootstrap)
     if fpm_trainer:
         depth.fpm_active.fill_(fpm_active)
         fpm_weights = depth.predictor.state_dict()
@@ -1428,9 +1578,14 @@ def main():
     if tgi:
         depth.record_versions = config.get("record_versions", False)
         depth.fpm_version = fpm_offset if fpm_active else -1
-        if restart is None:
+        if warm is not None:
+            depth.fpm_version = warm["round"]
+            collector.collect(collector.replay.capacity, policy_version=prior["actor_updates"], update_norm=False)
+            print(json.dumps(dict(btp_warm_round=warm["round"], replay_steps=collector.replay.count,
+                                  restored_networks=6, prior_transitions=prior_transitions)), flush=True)
+        elif restart is None:
             collector.collect(64, update_norm=True)
-        if args.from_scratch and restart is None:
+        if args.from_scratch and restart is None and warm is None:
             contacts = collector.replay.data["fpm_contact"][:collector.replay.count]
             touched = contacts.any(dim=(0,2))
             print(json.dumps(dict(priming_worlds_with_contact=int(touched.sum()),
@@ -1458,6 +1613,11 @@ def main():
         generators["imu"] = depth.imu_rng
     wm_updates, actor_updates = 0, 0
     progress = {}
+    if warm is not None:
+        wm_updates, actor_updates = prior["wm_updates"], prior["actor_updates"]
+        if bool(warm["config"].get("btp_routes")) == args.btp_routes:
+            progress = dict(warm["progress"], stop=None)
+        warm = None
     if restart is not None:
         wm_updates, actor_updates = course_restart.resume(
             restart, collector, policy, fpm_trainer, wm_opts, generators)
@@ -1480,7 +1640,7 @@ def main():
         tri = Recombination(env, geo, depth, config, min(args.tri_pairs, args.actor_batch))
         run["tri_scene_sha256"] = tri.digest
         (args.output / "config.json").write_text(json.dumps(run, indent=2) + "\n")
-    initial_transitions = collector.replay.count * args.envs
+    initial_transitions = prior_transitions + collector.replay.count * args.envs
     started = perf_counter()
     torch.cuda.reset_peak_memory_stats()
     device_peak = 0
@@ -1654,6 +1814,7 @@ def main():
             if pending:
                 stats, row["simulation_s"] = pending.finish()
                 row["transitions"] = collector.replay.count * args.envs
+            row["transitions"] += prior_transitions
             if args.tgi_cold:
                 replay = collector.replay
                 if row["transitions"] - step_count * args.envs < 200_000_000:

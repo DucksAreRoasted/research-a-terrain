@@ -10,6 +10,15 @@ from research_a.perception.observations import PELVIS_GRID
 
 WINDOW = DEPTH_AGE // EXPOSURE_STEPS + 1
 CACHE_FRAMES = 64
+MEMORY_AGE = 199  # Up to 3.98 seconds at 50 Hz.
+
+
+def memory_confidence(source, ages):
+    """Each cell keeps its measured height. Only trust decays after the live window."""
+    ticks = ages.gather(1, source.long().clamp_min(0))
+    trust = ((MEMORY_AGE + 1 - ticks).float() / (MEMORY_AGE - DEPTH_AGE)).clamp(0, 1)
+    return trust.masked_fill(source < 0, 0)
+
 
 
 def pelvis_query_grid(device, layout):
@@ -50,6 +59,7 @@ class GpuCourseDepth:
         center_policy=None,
         goal_policy=None,
         btp=None,
+        depth_bins=None,
     ):
         # Optional stateless callback(state, command, predicted, nominal) ->
         # (actor coordinates, query centers), both [batch, 2, 2] in root-frame meters.
@@ -62,17 +72,22 @@ class GpuCourseDepth:
             raise ValueError("Goal windows require PSTM without an FPM or center override")
         if btp is not None and (
             query_layout != "tgi" or not fpm_online or truth_map is not None
-            or representation != "H" or goal_policy is not None
+            or representation not in ("H", "HC") or goal_policy is not None
         ):
-            raise ValueError("BTP requires online FPM and H-only TGI PSTM")
+            raise ValueError("BTP requires online FPM and H or HC TGI PSTM")
         self.btp = btp
         self.goal_policy = goal_policy
         self.center_policy = center_policy
         if query_block < 1:
             raise ValueError("Expected a positive predictor block size")
-        if representation not in ("H", "HV", "HVA") or (representation != "H" and query_layout != "tgi"):
-            raise ValueError("Expected H, HV or HVA on TGI windows")
+        if representation not in ("H", "HV", "HVA", "HC") or (representation != "H" and query_layout != "tgi"):
+            raise ValueError("Expected H, HC, HV or HVA on TGI windows")
         self.representation = representation
+        if representation == "HC" and btp is None:
+            raise ValueError("HC requires the BTP and FPM depth path")
+        self.max_age = MEMORY_AGE if representation == "HC" else DEPTH_AGE
+        self.window = self.max_age // EXPOSURE_STEPS + 1
+        self.need_ages = representation in ("HC", "HVA")
         self.refresh_imagination = refresh_imagination
         self.collection_pending = False
         self.protected_exposures = 0
@@ -86,12 +101,14 @@ class GpuCourseDepth:
         self.mark_unknown = mark_unknown
         self.device = torch.device(device)
         self.noise_seed = None
-        self.archive_size = replay_capacity + DEPTH_AGE + 1
-        self.capacity = cache_frames if replay_capacity else WINDOW
-        if self.capacity < WINDOW:
+        self.archive_size = replay_capacity + self.max_age + 1
+        self.capacity = cache_frames if replay_capacity else self.window
+        if self.capacity < self.window:
             raise ValueError("Live cache must hold one complete exposure window")
         self.live_slots = self.capacity * count
-        self.branch_shape = (actor_batch, WINDOW + horizon // EXPOSURE_STEPS + 1)
+        self.branch_shape = (actor_batch, self.window + horizon // EXPOSURE_STEPS + 1)
+        if depth_bins is None:
+            depth_bins = 72 if btp is not None else 12
         self.surfaces = (
             None
             if truth_map is not None
@@ -99,6 +116,7 @@ class GpuCourseDepth:
                 atlas,
                 self.live_slots + self.branch_shape[0] * self.branch_shape[1],
                 device,
+                bins=depth_bins,
             )
         )
         self.ticks = torch.full(
@@ -114,7 +132,7 @@ class GpuCourseDepth:
         self.slot_episodes = torch.full_like(self.slot_ticks, -1)
         self.rows = torch.arange(count, device=device)
         self.sequence = torch.full_like(self.rows, -1)
-        self.lag = torch.arange(WINDOW, device=device)
+        self.lag = torch.arange(self.window, device=device)
         self.tgi = query_layout == "tgi"
         self.probes = 98 if self.tgi else 35
         self.grid = pelvis_query_grid(
@@ -230,7 +248,10 @@ class GpuCourseDepth:
                           torch.where(self.fpm_active, query_centers, self.nominal))
                 scan, counts = self._windows(state, refs, centers, sample, per_row, details, ages)
                 if self.btp is not None:
-                    corridor = self.btp.corridor(state, cmd, self.surfaces, refs)
+                    corridor = self.btp.corridor(
+                        state, cmd, self.surfaces, refs, inputs=inputs, heading_xy=yaw,
+                        ages=ages if self.representation == "HC" else None
+                    )
                     scan = torch.cat((scan, corridor), 1)
                 return scan, counts
             if self.fpm_online:
@@ -300,7 +321,14 @@ class GpuCourseDepth:
                 ),
                 -1,
             )
-        if self.representation != "H":
+        if self.representation == "HC":
+            if ages is None:
+                raise ValueError("HC requires the exposure clock")
+            confidence = memory_confidence(source, ages)
+            scan = torch.cat((scan, confidence.view(-1, 2, 49)), -1)
+            if details is not None:
+                details["confidence"] = confidence
+        elif self.representation != "H":
             valid = z.isfinite()
             scan = torch.cat((scan, valid.view(-1, 2, 49).float()), -1)
             if self.representation == "HVA":
@@ -309,7 +337,7 @@ class GpuCourseDepth:
                 else:
                     if ages is None:
                         raise ValueError("HVA requires the exposure clock")
-                    age = ages.gather(1, source.long().clamp_min(0)).float() / (DEPTH_AGE + 1)
+                    age = ages.gather(1, source.long().clamp_min(0)).float() / (self.max_age + 1)
                     age = age.masked_fill(~valid, 0.)
                 scan = torch.cat((scan, age.view(-1, 2, 49)), -1)
         if details is not None:
@@ -342,7 +370,7 @@ class GpuCourseDepth:
             from research_a.online.btp import STEPS, TOKEN, WIDTH
 
             seen = features[:, -WIDTH:].reshape(-1, len(STEPS), TOKEN)[..., 10:]
-            observed = seen.sum(dtype=torch.long)
+            observed = (seen > 0).sum(dtype=torch.long)
             b = self.coverage[self.groups.index("btp_" + group)]
             b[0].add_(observed)
             b[1].add_(seen.numel())
@@ -364,7 +392,7 @@ class GpuCourseDepth:
 
     @torch.no_grad()
     def observe(self, raw, steps, episodes, tick, *, details=None, capture_pose=None, expose=None, command=None):
-        if capture_pose is not None and self.archive_size != DEPTH_AGE + 1:
+        if capture_pose is not None and self.archive_size != self.max_age + 1:
             raise ValueError("Camera pose overrides require replay-free evaluation")
         self.generation += 1
         state = unpack(raw)
@@ -373,7 +401,7 @@ class GpuCourseDepth:
         position, rotation = state[:2] if capture_pose is None else capture_pose
         scheduled = steps % EXPOSURE_STEPS == 0
         if expose is not None:
-            if self.archive_size != DEPTH_AGE + 1:
+            if self.archive_size != self.max_age + 1:
                 raise ValueError("Exposure suppression is evaluation-only")
             scheduled &= expose
         exposed = scheduled.nonzero().flatten()
@@ -393,14 +421,14 @@ class GpuCourseDepth:
         recent = self.sequence[:, None] - self.lag
         refs = (self.rows[:, None] * self.capacity + recent % self.capacity).int()
         valid = (recent >= 0) & (self.slot_episodes[refs] == episodes[:, None])
-        valid &= self.slot_ticks[refs] >= tick - DEPTH_AGE
+        valid &= self.slot_ticks[refs] >= tick - self.max_age
         if details is not None:
             details["stamps"] = self.slot_ticks[refs].masked_fill(~valid, -1)
         return self.query(
             state,
             refs.masked_fill(~valid, -1).contiguous(),
             command, physical=True,
-            ages=tick-self.slot_ticks[refs] if self.representation == "HVA" else None,
+            ages=tick-self.slot_ticks[refs] if self.need_ages else None,
             details=details,
         )
 
@@ -429,7 +457,7 @@ class GpuCourseDepth:
         # The exposure clock restarts at episode step zero, not at the
         # beginning of replay. An absent required pose is data loss, not blindness.
         age = steps[:, None] % EXPOSURE_STEPS + EXPOSURE_STEPS * self.lag
-        expected = (age <= steps[:, None]) & (age <= DEPTH_AGE)
+        expected = (age <= steps[:, None]) & (age <= self.max_age)
         stamps = (starts[:, None] - age).masked_fill(~expected, -1)
         cols = stamps % self.archive_size
         archived = (self.ticks[rows[:, None], cols] == stamps) & (
@@ -464,7 +492,7 @@ class GpuCourseDepth:
             keys = rows[which] * self.archive_size + cols[which, column]
             unique, inverse = torch.unique(keys, return_inverse=True)
             row_ids, col_ids = unique // self.archive_size, unique % self.archive_size
-            replacements = scratch[:, :WINDOW].reshape(-1)[: len(unique)]
+            replacements = scratch[:, :self.window].reshape(-1)[: len(unique)]
             self.surfaces.write(
                 replacements,
                 self.position_at[row_ids, col_ids],
@@ -475,7 +503,7 @@ class GpuCourseDepth:
             refs[which, column] = replacements[inverse]
         refs.masked_fill_(~expected, -1)
         return GpuImaginedDepth(
-            self, refs, stamps, starts, steps, recorded, scratch[:, WINDOW:], rows
+            self, refs, stamps, starts, steps, recorded, scratch[:, self.window:], rows
         )
 
     def metrics(self):
@@ -553,14 +581,14 @@ class GpuImaginedDepth:
                 (now[exposed, None], self.stamps[exposed, :-1]), 1
             )
             self.sensor.imagined_exposures += len(exposed)
-        refs = self.refs.masked_fill(self.stamps < (now - DEPTH_AGE)[:, None], -1)
+        refs = self.refs.masked_fill(self.stamps < (now - self.sensor.max_age)[:, None], -1)
         if details is not None:
             details["stamps"] = self.stamps.masked_fill(refs < 0, -1).clone()
         observation = self.sensor.query(
             state,
             refs.contiguous(),
             command,
-            ages=now[:, None]-self.stamps if self.sensor.representation == "HVA" else None,
+            ages=now[:, None]-self.stamps if self.sensor.need_ages else None,
             offset=self.offset,
             terminal=terminal,
             before_event=before_event,
@@ -625,14 +653,14 @@ class FixedImaginedDepth:
                 self.stamps,
             )
             self.exposures = self.exposures + active.sum()
-        refs = self.refs.masked_fill(self.stamps < (now - DEPTH_AGE)[:, None], -1)
+        refs = self.refs.masked_fill(self.stamps < (now - self.sensor.max_age)[:, None], -1)
         if details is not None:
             details["stamps"] = self.stamps.masked_fill(refs < 0, -1).clone()
         features = self.sensor.query(
             state,
             refs,
             command,
-            ages=now[:, None]-self.stamps if self.sensor.representation == "HVA" else None,
+            ages=now[:, None]-self.stamps if self.sensor.need_ages else None,
             offset=self.offset,
             terminal=terminal,
             before_event=before_event,

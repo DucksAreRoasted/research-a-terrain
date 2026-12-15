@@ -103,12 +103,18 @@ def replay_check(collector, model, geo, seed):
         falls.append(geo.reward.termination(predicted[-1], soft=False))
     horizons = (1, 8, 16, 32)
 
+    def command(s, t):
+        if "route" in batch:
+            from research_a.online import btp_routes
+            return btp_routes.command(s, batch["route"][:, 0], t)
+        return geo.command(s)
+
     def observe(states):
         branch = sensor.branch(r, batch)
         result = {}
         for t, s in enumerate(states):
             detail = {}
-            branch(s, geo.command(s), details=detail)
+            branch(s, command(s, t), details=detail)
             if t in horizons or t == 0:
                 result[t] = detail["z"]
         return result
@@ -145,7 +151,7 @@ def replay_check(collector, model, geo, seed):
         torch.stack([unpack(x)[1] for x in real]),
         feet,
     )
-    fpm = sensor.predictor(foothold_input(physical[1], geo.command(physical[1])))
+    fpm = sensor.predictor(foothold_input(physical[1], command(physical[1], 1)))
     error = (fpm - labels[0]).norm(dim=-1).mean(1)
     actual_contacts = get("fpm_contact")
     result = {}

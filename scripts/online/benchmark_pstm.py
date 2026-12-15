@@ -1,6 +1,10 @@
 """Measure real GPU depth replay independently of policy/physics. One cache size per process."""
 
 import argparse
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
+from unittest.mock import patch
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -16,6 +20,42 @@ from research_a.online.gpu_course_depth import FixedImaginedDepth, GpuCourseDept
 from research_a.online.terrain_course import TerrainCourse, course_specs
 
 
+class KernelProfile:
+    """Collect stream times on graph replay only. Exclude replay-prefix reconstruction."""
+
+    def __init__(self):
+        self.events = defaultdict(list)
+
+    def timed(self, label, function, *args, **kwargs):
+        start, end = (torch.cuda.Event(enable_timing=True, external=True) for _ in range(2))
+        self.events[label].append((start, end))
+        start.record()
+        result = function(*args, **kwargs)
+        end.record()
+        return result
+
+    @contextmanager
+    def capture(self, sensor):
+        launch = wp.launch
+        fpm, btp = sensor.predictor.forward, sensor.btp.forward
+
+        def kernel(op, dim, *args, **kwargs):
+            label = op.key
+            if label == "query_frames":
+                label += f"_{dim[1]}"
+            return self.timed(label, launch, op, dim, *args, **kwargs)
+
+        with (
+            patch.object(wp, "launch", kernel),
+            patch.object(sensor.predictor, "forward", lambda *x: self.timed("fpm", fpm, *x)),
+            patch.object(sensor.btp, "forward", lambda *x: self.timed("btp", btp, *x)),
+        ):
+            yield
+
+    def times(self):
+        return {k: sum(a.elapsed_time(b) for a, b in pairs) for k, pairs in self.events.items()}
+
+
 def used():
     free, total = torch.cuda.mem_get_info()
     return total - free
@@ -28,7 +68,7 @@ def sentinel(sensor):
     flags = wp.to_torch(frames.flags)
     n = len(depth)
     ids = {0, n - 1}
-    for stride in (40960, 10240, 10033, 2304):
+    for stride in (40960, 10240, 10033, sensor.surfaces.cells * 4):
         for boundary in (2**31, 2**32, 2**33):
             i = boundary // stride
             if 2 <= i < n - 2:
@@ -55,11 +95,17 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--envs", type=int, default=48)
     parser.add_argument("--starts", type=int, default=24)
-    parser.add_argument("--cache", type=int, choices=(15, 32, 64), required=True)
+    parser.add_argument("--cache", type=int, choices=(15, 24, 32, 64), required=True)
+    parser.add_argument("--btp-weights", type=Path)
+    parser.add_argument("--depth-bins", type=int)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--repeat-quarter", action="store_true")
+    parser.add_argument("--profile-kernels", action="store_true")
     args = parser.parse_args()
+    if args.profile_kernels and not (args.graph and args.btp_weights):
+        parser.error("--profile-kernels requires --graph and --btp-weights")
+    profiler = KernelProfile() if args.profile_kernels else None
     device = "cuda:0"
     torch.manual_seed(108)
     wp.init()
@@ -84,7 +130,7 @@ def main():
 
     threading.Thread(target=monitor, daemon=True).start()
     result = dict(
-        config={**vars(args), "output": str(args.output)},
+        config={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         gpu=torch.cuda.get_device_name(),
         torch=str(torch.__version__),
         warp=wp.__version__,
@@ -93,6 +139,14 @@ def main():
     start = perf_counter()
     atlas = TerrainCourse(course_specs("validation", [4]))
     n, b = args.envs, args.starts
+    extra = {}
+    if args.btp_weights:
+        from research_a.online.btp import BodyTrajectory
+        weights = torch.load(args.btp_weights, map_location="cpu", weights_only=True)
+        body = BodyTrajectory().to(device).eval()
+        body.load_state_dict(weights["btp"])
+        extra.update(btp=body, forward_stride=2, fpm_weights=weights["fpm"], query_block=2048)
+    cmd = torch.tensor([0.95, 0., 0.], device=device)
     sensor = GpuCourseDepth(
         atlas,
         n,
@@ -102,8 +156,14 @@ def main():
         query_layout="tgi",
         fpm_online=True,
         mark_unknown=True,
-        command=lambda state: torch.zeros_like(state[0]),
+        command=lambda state: cmd.expand_as(state[0]) if args.btp_weights else torch.zeros_like(state[0]),
+        depth_bins=args.depth_bins,
+        **extra,
     )
+    if args.btp_weights:
+        sensor.fpm_active.fill_(True)
+        sensor.enable_noise(n, 109)
+    result["depth_bins"] = sensor.surfaces.frames.bins
     result["tested_slots"] = sentinel(sensor)
     torch.cuda.synchronize()
     result["setup_and_first_kernel_s"] = perf_counter() - start
@@ -142,12 +202,11 @@ def main():
     def prepare():
         return sensor.branch(replay, dict(start=ticks, env=rows))
 
-    fields = ("refs", "stamps", "start", "steps", "scratch")
+    fields = ("refs", "stamps", "start", "steps", "scratch", "rows")
 
     def run(branch):
-        for s in states:
-            last = branch(s)
-        return last
+        outputs = [branch(s) for s in states]
+        return torch.stack(outputs) if args.btp_weights else outputs[-1]
 
     graph = None
     torch.cuda.synchronize()
@@ -159,6 +218,7 @@ def main():
             if label == "all_miss":
                 sensor.slot_ticks.fill_(-1)
             elapsed = []
+            kernel_ms = []
             for i in range(args.repeats + 3):
                 if i == 3:
                     before = np.array(
@@ -174,12 +234,14 @@ def main():
                 if args.graph:
                     if graph is None:
                         prefix = [getattr(branch, k).clone() for k in fields]
+                        fixed = FixedImaginedDepth(sensor, *prefix)
                         if i < 2:
-                            last = run(FixedImaginedDepth(sensor, *prefix))
+                            last = run(fixed)
                         else:
                             graph = torch.cuda.CUDAGraph()
-                            with torch.cuda.graph(graph, stream=stream):
-                                last = run(FixedImaginedDepth(sensor, *prefix))
+                            profile = profiler.capture(sensor) if profiler else nullcontext()
+                            with profile, torch.cuda.graph(graph, stream=stream):
+                                last = profiler.timed("rollout", run, fixed) if profiler else run(fixed)
                             graph.replay()
                     else:
                         for key, target in zip(fields, prefix, strict=True):
@@ -189,11 +251,17 @@ def main():
                     last = run(branch)
                 torch.cuda.synchronize()
                 elapsed.append(perf_counter() - start)
+                if profiler and i >= 3:
+                    kernel_ms.append(profiler.times())
+                if args.graph:
+                    sensor.imagined_exposures += int(fixed.exposures)
                 if i == 2:
+                    torch.testing.assert_close(last, expected, rtol=0, atol=0)
                     finish_phase(label + "_warmup", sum(elapsed))
                 if i == 0:
                     if label == "normal":
                         expected = last.clone()
+                        result["output_sha256"] = hashlib.sha256(expected.cpu().numpy().tobytes()).hexdigest()
                     else:
                         torch.testing.assert_close(last, expected, rtol=0, atol=0)
             requests, miss, writes = (
@@ -220,6 +288,10 @@ def main():
                 hit_rate=1 - miss / requests,
                 terminal_queries=0,
             )
+            if kernel_ms:
+                result[label]["kernel_ms"] = {
+                    key: float(np.median([r[key] for r in kernel_ms])) for key in kernel_ms[0]
+                }
             if label == "all_miss":
                 assert requests == miss
                 if duplicates:

@@ -97,6 +97,11 @@ def describe(info, now, contact, *, span=0.04, edge=0.06, minimum=9):
 
 def assign_imagination_command(batch, generator):
     command = batch["command"][:, 0]
+    if "route" in batch:
+        from research_a.online.btp_routes import M5_WIDTH
+        if batch["route"].shape[-1] == M5_WIDTH:
+            batch["imagination_command"] = command
+            return
     stand = (
         torch.rand((len(command), 1), device=command.device, generator=generator) < 0.1
     )

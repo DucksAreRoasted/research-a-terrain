@@ -129,7 +129,12 @@ class Collector:
                 else:
                     self.command.copy_(self.course.command(course_state))
                     if cold is not None:
-                        self.command.copy_(cold.command(self.command))
+                        if getattr(e, "route", None) is not None:
+                            from research_a.online import btp_routes
+                            extras["route"] = btp_routes.snapshot(e)
+                            self.command.copy_(btp_routes.command(course_state, extras["route"]))
+                        else:
+                            self.command.copy_(cold.command(self.command))
                         extras["impulse_velocity"] = impulse
                         extras["explore"] = cold.explore
             previous = e.joints.from_controls(e.ctrl)

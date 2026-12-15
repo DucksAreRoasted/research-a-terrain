@@ -127,14 +127,14 @@ class StepActor(ColdActor):
         self.recipe = config.get("tgi_recipe", False)
         self.single_frame = self.recipe and not config.get("keep_history", False)
         self.lr_coef = config.get("lr_coef", .1) if self.recipe else 0.
-        self.scan_width = {"H": 102, "HV": 200, "HVA": 298}[config.get("representation", "H")]
+        self.scan_width = {"H": 102, "HC": 200, "HV": 200, "HVA": 298}[config.get("representation", "H")]
         if self.recipe:
             self.extra_norm = RunningNorm(self.scan_width)
         self.btp_head = None
         if config.get("btp"):
             from research_a.online.btp import WIDTH
-            if not (self.single_frame and self.fused and self.tgi_feedback and self.scan_width == 102):
-                raise ValueError("BTP requires the single-frame TGI H actor")
+            if not (self.single_frame and self.fused and self.tgi_feedback and config.get("representation", "H") in ("H", "HC")):
+                raise ValueError("BTP requires the single-frame TGI H or HC actor")
             self.btp_head = nn.Sequential(
                 nn.Linear(99 + WIDTH, 96), nn.ELU(), nn.Linear(96, 29)
             )
