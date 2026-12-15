@@ -22,6 +22,9 @@ def scaled_spec(cfg, level):
 def scaled_patch(cfg):
     _, level, profile = cfg.profile.split("/", 2)
     scale = int(level) / (LEVELS - 1)
+    if profile == "m6":
+        from research_a.online.m6_course import terrain
+        return terrain(cfg, scale)
     base_profile = "random_boxes_v2" if profile == "random_boxes_v2_legacy" else profile
     parts, spawn = generate_patch(replace(cfg, profile=base_profile))
     if scale == 1:

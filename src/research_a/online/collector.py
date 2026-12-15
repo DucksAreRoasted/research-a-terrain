@@ -94,6 +94,10 @@ class Collector:
         self.mirror = None
         self.policy_inputs = None
         self.landing_exploration = None
+        self.midstride = None
+        if getattr(env, "m6", False):
+            from research_a.online.m6_starts import MidStride
+            self.midstride = MidStride(env)
         self.fpm_online = getattr(depth, "fpm_online", False)
         if self.fpm_online and env.foot_forces is None:
             raise ValueError("Online FPM requires full foot contact forces")
@@ -266,10 +270,15 @@ class Collector:
                     self.active.sum(),
                 )
             )
+            if self.midstride is not None and self.replay.count % 25 == 0:
+                self.midstride.capture(e,self.active,fallen|timeout)
             ids = (fallen | timeout).nonzero().flatten()
             if ids.numel():
                 e.reset(ids)
                 self.history[ids] = 0
                 recovery = getattr(e, "recovery_starts", None)
                 self.active[ids] = recovery.contacts[ids] if recovery is not None else False
+                if self.midstride is not None:
+                    self.midstride.restore(e,ids)
+                    self.active[ids] = self.midstride.contacts[ids]
         return stats

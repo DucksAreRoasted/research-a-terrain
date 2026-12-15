@@ -84,6 +84,12 @@ def render(
     ray = rays[y, x]
     direction = r @ ray
     if keys.shape[0] > 0:
+        if keys.shape[1] == 3:
+            mask = keys[row, 2]
+            if mask == 0 or (mask == 1 and x < W//2) or (mask == 2 and x >= W//2) or (mask == 3 and y >= H//2):
+                frames.depth[slot, y, x] = float(wp.NAN)
+                points[row, y * W + x] = wp.vec3(0.0, 0.0, float(wp.NAN))
+                return
         robot = keys[row, 0]
         origin = origin + r @ shifts[robot]
         direction = r @ (tilts[robot] @ ray)

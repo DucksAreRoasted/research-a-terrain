@@ -636,7 +636,7 @@ def evaluate(
     for row in rows:
         specs = stage_specs(
             config.get("transfer_stage"), "validation", [row],
-            box_layout=config.get("box_layout", "v1"), m5=config.get("m5", False),
+            box_layout=config.get("box_layout", "v1"), m5=config.get("m5", False), m6=config.get("m6",False),
         )
         atlas = TerrainCourse(specs, pit_floor=config.get("pit_floor", False))
         e = TerrainG1(
@@ -944,6 +944,7 @@ def parse_training_args(argv=None):
     parser.add_argument("--imag-weight", type=float, default=.1)
     parser.add_argument("--max-kl", type=float, default=.05)
     parser.add_argument("--btp", action="store_true", help="Fresh TGI run with body trajectory and FPM windows")
+    parser.add_argument("--m6",action="store_true")
     parser.add_argument("--m5", action="store_true")
     parser.add_argument("--btp-routes", action="store_true", help="Vary heading and speed with route-conditioned imagination")
     parser.add_argument("--work-weight", type=float, default=0., help="Penalty per joule divided by body weight")
@@ -964,6 +965,8 @@ def parse_training_args(argv=None):
     args = parser.parse_args(argv)
     if args.representation == "HC" and (not args.m5 or args.depth_cache_frames < 40):
         parser.error("HC requires --m5 and at least 40 depth cache frames")
+    if args.m6 and not (args.m5 and args.from_scratch and args.tgi_cold and args.sensor_noise and args.representation=="HC"):
+        parser.error("M6 needs continuous M5 HC training with sensor noise")
     if args.m5 and not args.btp_routes:
         parser.error("--m5 requires --btp-routes")
     if args.btp_routes and (not args.btp or args.tri_weight):
@@ -1285,7 +1288,7 @@ def main():
     if args.btp:
         config["btp"] = True
         if args.btp_routes:
-            config.update(m5=args.m5, btp_routes=True, work_weight=args.work_weight)
+            config.update(m6=args.m6, m5=args.m5, btp_routes=True, work_weight=args.work_weight)
     config["representation"] = args.representation
     config["rising_edge"] = args.rising_edge
     config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay,
@@ -1331,7 +1334,7 @@ def main():
         "finish_m": FINISH,
     }
     specs = stage_specs(
-        args.transfer_stage, "train", args.train_rows, args.variants, box_layout=args.box_layout, m5=args.m5
+        args.transfer_stage, "train", args.train_rows, args.variants, box_layout=args.box_layout, m5=args.m5, m6=args.m6
     )
     if args.tgi_cold:
         if args.btp:
@@ -1520,6 +1523,7 @@ def main():
         if not isinstance(depth, GpuCourseDepth) or depth.truth_map is not None:
             parser.error("Sensor noise requires GPU camera PSTM")
         depth.enable_noise(args.envs, args.seed + 3021)
+        depth.m6 = args.m6
     collector = Collector(env, actor, seed=args.seed + 1, course=geo, depth=depth)
     if args.unified_c:
         collector.mirror = policy.mirror
@@ -1615,7 +1619,7 @@ def main():
     progress = {}
     if warm is not None:
         wm_updates, actor_updates = prior["wm_updates"], prior["actor_updates"]
-        if bool(warm["config"].get("btp_routes")) == args.btp_routes:
+        if bool(warm["config"].get("btp_routes")) == args.btp_routes and not args.m6:
             progress = dict(warm["progress"], stop=None)
         warm = None
     if restart is not None:
@@ -1830,6 +1834,9 @@ def main():
                            gait_unlocked=c.unlocked, gait_window=c.flat_last, gait_streak=c.streak)
             if env.recovery_starts is not None:
                 row["recovery_resets"] = env.recovery_starts.used
+            if args.m6:
+                row["midstride_resets"] = int(collector.midstride.used)
+                row["omni_worlds"] = int(env.omni.sum())
             row["falls_or_exits"] = int(stats[0])
             if collector.landing_exploration is not None:
                 row["landing_exploration"] = collector.landing_exploration.report()
@@ -1892,8 +1899,9 @@ def main():
                 progress = dict(progress, stop="requested_save")
                 print(json.dumps(dict(stop="requested_save", round=iteration)), flush=True)
             stop = args.transfer_stage and progress.get("stop")
-            if (iteration % args.save_every == 0 or iteration == args.rounds or best or stop
-                    or (args.tgi_cold and full_milestone(iteration))):
+            save_step = iteration - first_round + 1 if args.m6 else iteration
+            if (save_step % args.save_every == 0 or iteration == args.rounds or stop
+                    or (not args.m6 and (best or (args.tgi_cold and full_milestone(iteration))))):
                 saving = perf_counter()
                 if env.continuous:
                     (args.output / f"curriculum_{iteration}.json").write_text(

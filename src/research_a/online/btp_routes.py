@@ -29,7 +29,19 @@ def maneuver(route, offset=0):
         ),
         1,
     )
-    return mix, target
+    # Mode 4 stores two body-frame headings and a periodic switch schedule.
+    # A replay start needs only its episode clock, never future observations.
+    omni = mode == 4
+    speed, delay, period, yaw_rate = route[:,4:8].unbind(1)
+    t = clock + offset * CONTROL_DT - delay
+    phase = t.clamp_min(0) / period.clamp_min(1.)
+    alternation = 1 - ((phase % 2) - 1).abs()
+    blend = ((alternation - .5) * period / .35 + .5).clamp(0,1)
+    vx = torch.lerp(onset.cos(), strength.cos(), blend)
+    vy = torch.lerp(onset.sin(), strength.sin(), blend)
+    goal = torch.stack((speed*vx,speed*vy,yaw_rate*(1-2*blend)),1)
+    goal = goal * (t/.30).clamp(0,1)[:,None]
+    return torch.where(omni,1.,mix),torch.where(omni[:,None],goal,target)
 
 
 def sample(start, stage, enabled, generator):
@@ -189,6 +201,20 @@ def reset(env, rows, stage, enabled):
             ),
             1,
         )
+    if getattr(env, "m6", False):
+        omni = env.omni[rows]
+        u = torch.rand((len(params),8),device=params.device,generator=env.rng)
+        # Equal probability of sustained reverse, left, right, and two
+        # arbitrary-heading switch families. The latter can also turn.
+        kind = (u[:,0]*5).long()
+        first = torch.where(kind==0,math.pi,torch.where(kind==1,math.pi/2,
+                            torch.where(kind==2,-math.pi/2,(u[:,1]*2-1)*math.pi)))
+        second = torch.where(kind<3,first,first + .6 + u[:,2]*(2*math.pi-1.2))
+        custom = torch.stack((.24+.16*u[:,3],.4*u[:,4],3.+3.*u[:,5],
+                    (kind==4)*(.8*u[:,6]-.4),-torch.ones_like(first),
+                    torch.full_like(first,4.),first,second),1)
+        params[:,4:12] = torch.where(omni[:,None],custom,params[:,4:12])
+        yaw = torch.where(omni,(u[:,7]*2-1)*math.pi,yaw)
     env.route[rows] = params
     env.qpos[rows, 3] = (yaw / 2).cos()
     env.qpos[rows, 6] = (yaw / 2).sin()

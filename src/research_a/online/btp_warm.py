@@ -25,6 +25,16 @@ def read_weights(filename, run):
         if (key == "depth_cache_frames" and run.get("representation") == "HC"
                 and run[key] >= saved[key] >= 40):
             continue
+        if key == "actor_batch" and run.get("m6") and 1024 <= run[key] <= saved[key]:
+            continue
+        if key == "replay_geometry" and run.get("m6") and saved.get("m5") and not saved.get("m6"):
+            from research_a.online.terrain_course import TerrainCourse, stage_specs
+            from research_a.online.continuous_course import expand_specs
+            parent = stage_specs(run["transfer_stage"], "train", run["train_rows"],
+                                 run["variants"], box_layout=run["box_layout"], m5=True)
+            if TerrainCourse(expand_specs(parent), pit_floor=run["pit_floor"]).replay_geometry() != saved[key]:
+                raise ValueError("M6 parent scene or calibration mismatch")
+            continue
         if key == "replay_geometry" and run.get("m5") and not saved.get("m5"):
             # Only a weight transfer may change the box tile. Verify the full
             # parent atlas including camera calibration before fresh collection.

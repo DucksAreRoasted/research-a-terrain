@@ -101,6 +101,7 @@ class GpuCourseDepth:
         self.mark_unknown = mark_unknown
         self.device = torch.device(device)
         self.noise_seed = None
+        self.m6 = False
         self.archive_size = replay_capacity + self.max_age + 1
         self.capacity = cache_frames if replay_capacity else self.window
         if self.capacity < self.window:
@@ -191,7 +192,24 @@ class GpuCourseDepth:
         if self.noise_seed is None:
             return None
         from research_a.online.sensor_noise import exposure_keys
-        return exposure_keys(rows, tick, self.noise_seed)
+        keys = exposure_keys(rows, tick, self.noise_seed)
+        if self.m6:
+            # Reproducible per-camera occlusions in 0.4 s blocks, including rebuilds.
+            block = (tick + rows * 17) // 20
+            mask = ((block * 1103515245 + rows * 12345 + self.noise_seed) >> 16) % 16
+            keys = torch.cat((keys, mask.int()[:,None]),1)
+        return keys
+
+    def visible_refs(self, rows, now, stamps, refs):
+        if not self.m6:
+            return refs
+        # Staggered random phase, periodic erasure, variable post-reset blackout.
+        # Use absolute exposure stamps so discarded frames cannot reappear.
+        phase = (rows * 1640531513 + self.noise_seed) % 300
+        epoch = (now + phase) // 300
+        cutoff = epoch*300-phase
+        blank = (((epoch * 1103515245 + rows * 7919 + self.noise_seed) >> 14) % 5) * 25
+        return refs.masked_fill(stamps < (cutoff+blank)[:,None], -1)
 
     def features(self, state, refs, command=None, *, per_row=False, details=None, ages=None):
         # Preserve outer no_grad during collection. No parameter gradients enter
@@ -422,6 +440,8 @@ class GpuCourseDepth:
         refs = (self.rows[:, None] * self.capacity + recent % self.capacity).int()
         valid = (recent >= 0) & (self.slot_episodes[refs] == episodes[:, None])
         valid &= self.slot_ticks[refs] >= tick - self.max_age
+        if self.m6:
+            valid &= self.visible_refs(self.rows, tick, self.slot_ticks[refs], refs) >= 0
         if details is not None:
             details["stamps"] = self.slot_ticks[refs].masked_fill(~valid, -1)
         return self.query(
@@ -582,6 +602,7 @@ class GpuImaginedDepth:
             )
             self.sensor.imagined_exposures += len(exposed)
         refs = self.refs.masked_fill(self.stamps < (now - self.sensor.max_age)[:, None], -1)
+        refs = self.sensor.visible_refs(self.rows, now, self.stamps, refs)
         if details is not None:
             details["stamps"] = self.stamps.masked_fill(refs < 0, -1).clone()
         observation = self.sensor.query(
@@ -654,6 +675,7 @@ class FixedImaginedDepth:
             )
             self.exposures = self.exposures + active.sum()
         refs = self.refs.masked_fill(self.stamps < (now - self.sensor.max_age)[:, None], -1)
+        refs = self.sensor.visible_refs(self.rows, now, self.stamps, refs)
         if details is not None:
             details["stamps"] = self.stamps.masked_fill(refs < 0, -1).clone()
         features = self.sensor.query(

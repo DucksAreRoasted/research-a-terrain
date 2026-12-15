@@ -52,10 +52,13 @@ class Park(TerrainCourse):
         )
 
 
-def make_map(classic=False):
-    atlas = Park(stage_specs("D", "validation", [1, 4, 8], box_layout="v2", m5=True))
+def make_map(classic=False, m6_map=False):
+    rows = [1, 5, 9] if m6_map else [1, 4, 8]
+    atlas = Park(
+        stage_specs("D", "validation", rows, box_layout="v2", m5=True, m6=m6_map)
+    )
     atlas.classic = classic
-    if not classic:
+    if not classic and not m6_map:
         for k, (parts, spawn) in enumerate(atlas.tiles):
             atlas.tiles[k] = (hiking_tile(k % 6, k // 6) + [parts[-1]], spawn)
     locations = [(x, y, 0.0) for x in X for y in Y]
@@ -104,16 +107,19 @@ def latest():
 
 
 class Roam:
-    def __init__(self, weights, classic=False):
+    def __init__(self, weights, classic=False, m6_map=False, vision="memory"):
+        self.m6_map = m6_map
+        self.vision = vision
         self.classic = classic
         cp = torch.load(weights, map_location="cpu", weights_only=True)
         self.step = cp["round"]
         cfg = cp["config"]
+        self.version = "M6" if cfg.get("m6") else "M5"
         if not (cfg.get("m5") and cp["fpm_active"]):
             raise ValueError("Select M5 weights with active FPM")
         self.device = "cuda:0"
         self.actor, body = load_policy(cp, self.device)
-        self.atlas = atlas = make_map(classic)
+        self.atlas = atlas = make_map(classic, m6_map)
         self.model = m = flat_model(terrain=atlas, ground_plane=False)
         m.opt.iterations = 20
         m.opt.ls_iterations = 50
@@ -135,6 +141,15 @@ class Roam:
             query_block=1,
         )
         self.sensor.fpm_active.fill_(True)
+        if vision != "memory":
+            read = self.sensor.surfaces.read
+
+            def limited_read(refs, xy):
+                masked = refs.clone()
+                masked[:, int(vision == "latest") :] = -1
+                return read(masked, xy)
+
+            self.sensor.surfaces.read = limited_read
         self.history = torch.zeros(1, HISTORY, FRAME, device=self.device)
         self.lag = torch.arange(HISTORY - 1, -1, -1, device=self.device)
         self.episode = torch.zeros(1, dtype=torch.long, device=self.device)
@@ -228,9 +243,14 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--preview", type=Path)
     parser.add_argument("--verify-ui", action="store_true")
-    parser.add_argument("--classic", action="store_true")
+    maps = parser.add_mutually_exclusive_group()
+    maps.add_argument("--classic", action="store_true")
+    maps.add_argument("--m6-map", action="store_true")
+    parser.add_argument(
+        "--vision", choices=("memory", "latest", "blind"), default="memory"
+    )
     args = parser.parse_args()
-    sim = Roam(args.weights or latest(), args.classic)
+    sim = Roam(args.weights or latest(), args.classic, args.m6_map, args.vision)
     sim.warmup()
     if args.smoke:
         smoke(sim)

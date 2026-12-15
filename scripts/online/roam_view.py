@@ -185,16 +185,18 @@ def hud(sim, w, h, show_map, keys, overview):
     inside = 0 <= x - X[tier] < 8 and 0 <= y - Y[lane] < 8
     title = (LANES[lane] + "   /   " + LEVELS[tier]) if inside else "自由广场"
     im, d = panel(302, 160)
+    scene_name = "TERRAIN" if sim.classic else "M6 山地" if sim.m6_map else "HIKING"
+    view_name = {"memory": "记忆", "latest": "单帧", "blind": "全盲"}[sim.vision]
     label(
         d,
         16,
         23,
-        "G1   /   TERRAIN" if sim.classic else "G1   /   HIKING",
+        f"{scene_name}   /   {view_name}",
         17,
         CYAN,
         True,
     )
-    label(d, 284, 23, f"M5    {sim.step} 轮", 14, DIM, False, "rm")
+    label(d, 284, 23, f"{sim.version}    {sim.step} 轮", 14, DIM, False, "rm")
     label(d, 16, 59, title, 22, TEXT, True)
     status = (
         "已跌倒"

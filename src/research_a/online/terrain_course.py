@@ -42,10 +42,12 @@ def course_specs(split, rows, variants=1):
                 yield f"{split}_r{row:02d}_c{col:02d}", patch_config(split, row, col)
 
 
-def stage_specs(stage, split, rows, variants=1, *, box_layout="v1", m5=False):
+def stage_specs(stage, split, rows, variants=1, *, box_layout="v1", m5=False, m6=False):
     kinds = {"B": ("random_rough", "stairs", "slopes_ridges"), "C": ("stairs", "gaps")}
     for name, cfg in course_specs(split, rows, variants):
-        if stage in kinds:
+        if m6:
+            yield name+"_m6", replace(cfg,profile="m6")
+        elif stage in kinds:
             if cfg.kind in kinds[stage]:
                 yield stage + "_" + name, replace(cfg, profile="transfer_" + stage)
         elif stage in (None, "D") and cfg.kind == "random_boxes" and box_layout == "v2":
@@ -56,6 +58,9 @@ def stage_specs(stage, split, rows, variants=1, *, box_layout="v1", m5=False):
 
 
 def stage_patch(cfg):
+    if cfg.profile == "m6":
+        from research_a.online.m6_course import terrain
+        return terrain(cfg, cfg.difficulty)
     if cfg.profile.startswith("continuous/"):
         from research_a.online.continuous_course import scaled_patch
         return scaled_patch(cfg)
@@ -360,6 +365,9 @@ class TerrainG1(FlatG1):
             self.draw = [torch.zeros_like(self.tile, dtype=torch.bool if i == 3 else torch.long)
                          for i in range(5)]
             self.speed_error = torch.zeros_like(self.command_distance)
+        self.m6 = training and config.get("m6",False)
+        if self.m6:
+            self.omni = torch.zeros_like(self.tile,dtype=torch.bool)
         self.training = training
         self.reset()
 
@@ -379,6 +387,12 @@ class TerrainG1(FlatG1):
             count = len(self.tile[rows])
             if self.continuous:
                 assignment, *draw = self.curriculum.sample(count, self.rng)
+                if self.m6:
+                    free = torch.rand(count, device=self.device, generator=self.rng) < .50
+                    self.omni[rows] = free
+                    assignment = torch.where(free,self.curriculum.tiles[draw[0],0,0],assignment)
+                    draw[1] = draw[1].masked_fill(free,0)
+                    draw[3] = draw[3] & ~free
                 for dst, value in zip(self.draw, draw, strict=True):
                     dst[rows] = value
             else:
@@ -399,6 +413,8 @@ class TerrainG1(FlatG1):
                         pose = origin + start
                         pose[:, 2] += self.initial[2]
                         self.qpos[rows, :3] = torch.where(local[:, None], pose, self.qpos[rows, :3])
+                    if self.m6:
+                        self.qpos[rows,:2] = torch.where(free[:,None],origin[:,:2]+4.,self.qpos[rows,:2])
                     self.spawn_xy[rows] = self.qpos[rows, :2]
                     self.speed_error[rows] = 0
                     if self.unified_c:
@@ -410,6 +426,9 @@ class TerrainG1(FlatG1):
                 self.qvel[rows, :2] = .02*jitter
                 if self.cold is not None:
                     self.cold.reset(rows, self.draw[1][rows] == 0, self.qvel, self.rng)
+                if self.m6:
+                    self.qvel[rows] = self.qvel[rows].masked_fill(free[:,None],0.)
+                    self.cold.explore[rows] &= ~free
                 if self.route is not None:
                     from research_a.online import btp_routes
                     enabled = (self.draw[1][rows] > 0) | self.cold.explore[rows]
@@ -482,16 +501,22 @@ class TerrainG1(FlatG1):
             fallen = self.feedback_reward.termination(unpack(next_state), soft=False)
             timeout = self.steps >= self.max_steps
         self.passed = (local[:, 0] >= FINISH) & ~(fallen | self.exited)
+        if self.m6:
+            timeout |= self.omni & (self.steps >= 400)
+            self.passed &= ~self.omni
         if self.curriculum is not None and self.directed:
             ended = timeout | fallen | self.exited | self.passed
             if self.continuous:
                 group, level, role, partial, epoch = self.draw
-                self.curriculum.record(*(x[ended] for x in self.draw), self.passed[ended])
+                scored = ended & ~self.omni if self.m6 else ended
+                self.curriculum.record(*(x[scored] for x in self.draw), self.passed[scored])
                 self.speed_error += (next_state[:, 36]-.45).abs()
                 # Count early failures once. Missing time contributes zero speed.
                 done = ((self.steps == 250) | (ended & (self.steps < 250))) & (level == 0) & ~partial
                 if self.cold is not None:
                     done &= ~self.cold.explore
+                if self.m6:
+                    done &= ~self.omni
                 alive = (self.steps == 250) & ~fallen & ~self.exited
                 distance = next_state[:, 0] - self.spawn_xy[:, 0]
                 error = (self.speed_error + (250-self.steps).clamp_min(0)*.45)/250
