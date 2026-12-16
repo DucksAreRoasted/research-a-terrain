@@ -170,6 +170,8 @@ class Collector:
                         extras["fpm_version"] = torch.full_like(e.steps, self.depth.fpm_version)
                     if getattr(self.depth, "record_windows", False):
                         extras["terrain_observation"] = terrain
+                    if getattr(self.depth, "record_preview", False):
+                        extras["m9_scan"] = terrain
                 if self.policy_inputs is None:
                     mean = self.actor.mean(self.history, mask, self.command, terrain)
                 else:

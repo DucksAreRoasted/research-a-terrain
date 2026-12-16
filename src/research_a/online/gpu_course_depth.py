@@ -47,11 +47,18 @@ class GpuCourseDepth:
         query_block=128,
         refresh_imagination=True,
         representation="H",
+        m9=False,
     ):
         if query_block < 1:
             raise ValueError("Expected a positive predictor block size")
         if representation not in ("H", "HV", "HVA") or (representation != "H" and query_layout != "tgi"):
             raise ValueError("Expected H, HV or HVA on TGI windows")
+        self.preview = None
+        if m9:
+            if truth_map is not None or query_layout != "tgi" or representation != "H":
+                raise ValueError("M9 needs causal TGI H windows")
+            from .m9 import preview_grid
+            self.preview = preview_grid(device)
         self.representation = representation
         self.refresh_imagination = refresh_imagination
         self.collection_pending = False
@@ -213,7 +220,17 @@ class GpuCourseDepth:
                          else self.truth_map.sample(xy)[1])
                     source = None
                 else:
-                    z, source = self.surfaces.read(refs, xy)
+                    if self.preview is None:
+                        z, source = self.surfaces.read(refs, xy)
+                    else:
+                        ahead = torso[:, None, :2] + self.preview @ heading(torso_r)[:, :2, :2].mT
+                        queries = torch.cat((xy, ahead.detach()), 1)
+                        heights_all, sources = self.surfaces.read(refs, queries)
+                        z, source = heights_all[:, :98], sources[:, :98]
+                        far = heights_all[:, 98:].detach()
+                        visible = far.isfinite()
+                        relative = (torso[:, 2:3].detach() - far - .5).clamp(-1, 1)
+                        preview = torch.cat((relative.masked_fill(~visible, 0.), visible.float()), 1)
                 z = z.detach()
                 torso_z = torso[:, 2:3]
                 if self.scan_grad not in ("height", "both"):
@@ -251,7 +268,10 @@ class GpuCourseDepth:
                         cells=cells, centers=centers, xy=xy, z=z, source=source
                     )
                 counts = z.isfinite().sum(1)
-                return scan.flatten(1), counts if per_row else counts.sum()
+                features = scan.flatten(1)
+                if self.preview is not None:
+                    features = torch.cat((features, preview), 1)
+                return features, counts if per_row else counts.sum()
             if self.fpm_online:
                 # Project root-frame (x, y, 0) into the horizontal query frame.
                 centers = (centers @ rotations[:, :2, :2].mT) @ yaw

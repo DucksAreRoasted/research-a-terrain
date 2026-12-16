@@ -177,7 +177,7 @@ class OnlineReplay:
             out = {
                 k: v[slots, rows]
                 for k, v in self.data.items()
-                if k not in ("next_state", "frame")
+                if k not in ("next_state", "frame", "m9_scan")
             }
             terminal = self.data["next_state"][slots[:, -1], env]
             out["state"] = torch.cat((out["state"], terminal[:, None]), 1)

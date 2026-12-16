@@ -128,6 +128,13 @@ class StepActor(ColdActor):
         self.single_frame = self.recipe and not config.get("keep_history", False)
         self.lr_coef = config.get("lr_coef", .1) if self.recipe else 0.
         self.scan_width = {"H": 102, "HV": 200, "HVA": 298}[config.get("representation", "H")]
+        self.m9 = config.get("m9", False)
+        if self.m9:
+            if not (self.fused and self.single_frame and self.tgi_feedback and self.scan_width == 102):
+                raise ValueError("M9 needs a single-frame D actor")
+            from .m9 import CELLS
+            self.scan_width += 2 * CELLS
+            self.preview_gate = nn.Linear(99 + 102, CELLS)
         if self.recipe:
             self.extra_norm = RunningNorm(self.scan_width)
         self.rising_edge = config.get("rising_edge", False)
@@ -169,6 +176,11 @@ class StepActor(ColdActor):
                            self.norm.commands(command)), 1)
         else:
             x = self.norm(history, mask, command)
+        if self.m9:
+            local = torch.cat((x, self.extra_norm(terrain)[:, :102]), 1)
+            height, visible = terrain[:, 102:].chunk(2, dim=1)
+            weight = 2 * self.preview_gate(local).sigmoid()
+            return torch.cat((local, weight * visible * height * 4., visible), 1)
         if self.recipe and self.adapt is None:
             terrain = self.extra_norm(terrain)
         return torch.cat((x, terrain), 1)

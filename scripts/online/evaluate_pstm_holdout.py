@@ -29,7 +29,7 @@ def holdout_sensor(cp, env, geo, *, truth=False, nominal=False, force_fpm=False,
         env.device,
         replay_capacity=0,
         actor_batch=actor_batch,
-        representation=cfg.get("representation", "H"),
+        representation=cfg.get("representation", "H"), m9=cfg.get("m9", False),
         forward_stride=cfg.get("forward_stride", 1),
         query_layout="tgi",
         fpm_online=True,
@@ -114,13 +114,18 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
             updating.fill_(False)
         details = {} if record_transition is not None else None
         scan = sensor.observe(raw, env.steps, env.episode, t, details=details, expose=updating if stop_x is not None or stop_tick is not None else None)
-        blind = (scan.view(n, 2, -1)[..., 2:51] == 2).all((1, 2))
+        local = scan[:, :102] if actor.m9 else scan
+        blind = (local.reshape(n, 2, -1)[..., 2:51] == 2).all((1, 2))
         cmd = geo.command(state)
-        flat = scan.clone().view(n, 2, -1)
+        flat = local.clone().view(n, 2, -1)
         heights = flat[..., 2:51]
         visible = heights != 2
         center = (heights * visible).sum(-1, keepdim=True) / visible.sum(-1, keepdim=True).clamp_min(1)
         heights.copy_(torch.where(visible, center, heights))
+        if actor.m9:
+            ahead, valid = scan[:, 102:].chunk(2, 1)
+            average = (ahead * valid).sum(1, keepdim=True) / valid.sum(1, keepdim=True).clamp_min(1)
+            flat = torch.cat((flat.flatten(1), average * valid, valid), 1)
         if scan_transform is not None:
             if flatten_heights:
                 raise ValueError("Choose a single scan intervention")

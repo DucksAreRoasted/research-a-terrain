@@ -23,6 +23,7 @@ from research_a.online.dynamics import dynamics_step, new_model, training_losses
 from research_a.online.footholds import OnlineFootholdTrainer
 from research_a.online.gpu_course_depth import FixedImaginedDepth, GpuCourseDepth, GpuImaginedDepth
 from research_a.online.low_step import StepActor
+from research_a.online.m9 import forecast_loss, mirror_preview, support_examples
 from research_a.online.start_sampling import assign_imagination_command, sample_starts
 from research_a.online.wm_terrain import WIDTH, fit_terrain, load_world
 from research_a.online.normalization import RunningNorm
@@ -239,10 +240,13 @@ def imagined_loss(
     ids = torch.randint(len(h), (min(len(h), 4096),), device=h.device)
     h, mask, cmd, terrain = h[ids], mask[ids], cmd[ids], terrain[ids]
     if actor.tgi_feedback:
-        feet = terrain.reshape(len(terrain), 2, -1).flip(1)
+        local = terrain[:, :102] if actor.m9 else terrain
+        feet = local.reshape(len(terrain), 2, -1).flip(1)
         centers = torch.stack((feet[..., 0], -feet[..., 1]), -1)
         patches = feet[..., 2:].reshape(len(feet), 2, -1, 7, 7).flip(-1).flatten(2)
         flipped = torch.cat((centers, patches), -1).flatten(1)
+        if actor.m9:
+            flipped = torch.cat((flipped, mirror_preview(terrain[:, 102:])), 1)
     else:
         flipped = terrain.reshape(-1, 2, 7, 5).flip(-1).flatten(1)
     original = actor.mean(h, mask, cmd, terrain)
@@ -250,6 +254,8 @@ def imagined_loss(
     loss = -total.mean() + 2.0 * (mirrored - mirror.action(original)).square().mean()
     if actor.lr_coef:
         loss = loss - actor.lr_coef * likelihood_ratio(log_probs, labels, values, alive)
+    if actor.m9:
+        loss = loss + .1 * forecast_loss(actor, batch)
     if actor.recipe:
         recorded.append(final_features.detach())
     return loss, torch.stack(recorded).flatten(0, 1), labels.flatten(), torch.stack(events).float().mean()
@@ -265,7 +271,8 @@ class CourseActorGraph:
         self.warmups = 0
         self.batch = {
             key: torch.empty_like(batch[key])
-            for key in ("state", "previous", "history", "history_mask", "contact", "command", "imagination_command") if key in batch
+            for key in ("state", "previous", "history", "history_mask", "contact", "command", "imagination_command",
+                        "m9_scan", "m9_target", "m9_mask") if key in batch
         }
         self.prefix = {
             key: torch.empty_like(getattr(depth, key))
@@ -508,7 +515,7 @@ def evaluate(
             if pstm_backend == "gpu":
                 sensor = GpuCourseDepth(
                     atlas, e.num_envs, e.device, replay_capacity=0,
-                    representation=config.get("representation", "H"),
+                    representation=config.get("representation", "H"), m9=config.get("m9", False),
                     forward_stride=config.get("forward_stride", 1),
                     query_layout=query_layout, fpm_weights=fpm_weights,
                     command=geo.command, fpm_online=fpm_online,
@@ -742,6 +749,7 @@ def parse_training_args(argv=None):
     parser.add_argument("--symmetry-weight", type=float, default=2.)
     parser.add_argument("--imag-weight", type=float, default=.1)
     parser.add_argument("--max-kl", type=float, default=.05)
+    parser.add_argument("--m9", action="store_true")
     preset = parser.parse_known_args(argv)[0]
     if preset.tgi_cold and not preset.resume:
         parser.set_defaults(from_scratch=True, imag_noise=.2, wm_contact="g1",
@@ -1033,6 +1041,11 @@ def main():
     if args.representation != "H" and (not args.from_scratch or args.terrain_adapter or args.scan_source != "pstm"):
         parser.error("Representation ablations require the unified from-scratch camera actor")
     config["representation"] = args.representation
+    if args.m9:
+        if not (args.tgi_cold and tgi and args.scan_source == "pstm" and args.representation == "H"
+                and args.actor_horizon == 32 and not args.freeze_imagined_depth):
+            parser.error("M9 requires D cold, PSTM H and refreshed 32-step imagination")
+        config["m9"] = True
     config["rising_edge"] = args.rising_edge
     config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay)
     config["forward_stride"] = args.forward_stride or config.get("forward_stride", 1)
@@ -1079,6 +1092,8 @@ def main():
     if args.tgi_cold:
         run.update(architecture="Random G1 TGI imagination only", actor_history=1,
                    wm_objective="successor", replay_history=HISTORY)
+    if args.m9:
+        run.update(architecture="M9 shared support forecast and causal preview", actor_scan=162)
     if args.from_scratch:
         from research_a.online.continuous_course import expand_specs
         run["box_center_first"] = (
@@ -1220,7 +1235,7 @@ def main():
                 cache_frames=args.depth_cache_frames,
                 query_block=args.fpm_query_block,
                 refresh_imagination=not args.freeze_imagined_depth,
-                representation=args.representation,
+                representation=args.representation, m9=args.m9,
                 scan_grad=args.scan_grad,
                 horizon=args.actor_horizon, query_layout=args.query_layout, fpm_weights=fpm_weights, command=geo.command,
                 fpm_online=args.fpm_online,
@@ -1236,6 +1251,7 @@ def main():
         depth.fpm_version = -1
     if depth is not None:
         depth.record_windows = args.record_depth_windows
+        depth.record_preview = args.m9
     if args.sensor_noise:
         if not isinstance(depth, GpuCourseDepth) or depth.truth_map is not None:
             parser.error("Sensor noise requires GPU camera PSTM")
@@ -1499,6 +1515,8 @@ def main():
                     if depth is not None
                     else None
                 )
+                if args.m9:
+                    starts.update(support_examples(collector.replay, starts))
                 row.update(policy.update(starts, horizon, branch), horizon=horizon)
                 actor_updates += 1
                 row["actor_updates"] = actor_updates
