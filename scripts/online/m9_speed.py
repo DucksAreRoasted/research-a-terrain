@@ -38,8 +38,8 @@ def check(directory):
         times.append(dt)
     mean = sum(times) / len(times)
     print(f"M9 last 40 rounds: mean={mean:.4f}s p95={sorted(times)[37]:.4f}s")
-    if mean > 1.5:
-        raise SystemExit("Mean exceeds 1.5 s/round")
+    if mean > 0.8:
+        raise SystemExit("Mean exceeds 0.8 s/round")
 
 
 if __name__ == "__main__":
