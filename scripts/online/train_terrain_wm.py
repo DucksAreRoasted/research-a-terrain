@@ -359,6 +359,7 @@ class Imagination:
         self.actor_opts = () if getattr(actor, "gated", False) else tgi_optimizers(actor, "actor", args.actor_lr)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=args.critic_lr)
         self.critic_epochs = args.critic_epochs
+        self.critic_graph = None
         self.check_graph = getattr(args, "check_graph", False)
         self.actor_backend = args.actor_backend
         compiler = getattr(args, "actor_compiler", "inductor")
@@ -457,20 +458,28 @@ class Imagination:
                 dest.copy_(source)
             self.critic[0].update(features)
             features = features[:len(labels)]
-        for _ in range(self.critic_epochs):
-            order = torch.randperm(len(labels), device=labels.device)
-            for ids in order.chunk(4):
-                self.critic_opt.zero_grad(set_to_none=True)
-                value_loss = (
-                    (self.critic(features[ids]).squeeze(-1) - labels[ids])
-                    .square()
-                    .mean()
-                )
-                value_loss.backward()
-                nn.utils.clip_grad_norm_(
-                    self.critic.parameters(), 1.0, error_if_nonfinite=True
-                )
-                self.critic_opt.step()
+        if self.actor.m9 and labels.is_cuda and len(labels) % 4 == 0:
+            from research_a.online.critic_graph import CriticGraph
+            if self.critic_graph is None or self.critic_graph.features.shape != features.shape:
+                self.critic_graph = CriticGraph(features, labels)
+            value_loss = self.critic_graph.update(
+                self.critic, self.critic_opt, features, labels, self.critic_epochs
+            )
+        else:
+            for _ in range(self.critic_epochs):
+                order = torch.randperm(len(labels), device=labels.device)
+                for ids in order.chunk(4):
+                    self.critic_opt.zero_grad(set_to_none=True)
+                    value_loss = (
+                        (self.critic(features[ids]).squeeze(-1) - labels[ids])
+                        .square()
+                        .mean()
+                    )
+                    value_loss.backward()
+                    nn.utils.clip_grad_norm_(
+                        self.critic.parameters(), 1.0, error_if_nonfinite=True
+                    )
+                    self.critic_opt.step()
         return {
             "touchdown_event_fraction": event_rate.item(),
             "actor_loss": loss.item(),

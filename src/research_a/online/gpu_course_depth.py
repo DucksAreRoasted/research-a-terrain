@@ -86,6 +86,7 @@ class GpuCourseDepth:
                 atlas,
                 self.live_slots + self.branch_shape[0] * self.branch_shape[1],
                 device,
+                bins=72 if m9 else 12,
             )
         )
         self.ticks = torch.full(

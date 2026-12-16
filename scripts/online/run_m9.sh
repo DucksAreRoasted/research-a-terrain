@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mode=${1:?bench or train}
 out=${2:?new output directory}
-common=(--m9 --tgi-cold --seed 109 --eval-seed 111 --margin-weight 2 --touchdown-delay 5
+common=(--m9 --tgi-cold --depth-cache-frames 56 --seed 109 --eval-seed 111 --margin-weight 2 --touchdown-delay 5
         --amp none --actor-compiler inductor --box-layout v2 --sensor-noise --support-replay --profile-phases)
 case "$mode" in
   bench)

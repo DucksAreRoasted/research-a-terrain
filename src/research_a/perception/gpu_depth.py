@@ -6,7 +6,7 @@ import warp as wp
 
 from research_a.simulation.sensors import HEIGHT, MOUNT, WIDTH, camera_rays
 
-BINS = wp.constant(12)
+assert WIDTH <= 256 and HEIGHT <= 128  # Packed bounds use four bytes per cell.
 PIXELS = WIDTH * HEIGHT
 W = wp.constant(WIDTH)
 H = wp.constant(HEIGHT)
@@ -22,7 +22,8 @@ class Frames:
     positions: wp.array(dtype=wp.vec3)
     rotations: wp.array(dtype=wp.mat33)
     flags: wp.array3d(dtype=wp.uint8)
-    bounds: wp.array3d(dtype=wp.int32)
+    bins: int
+    bounds: wp.array2d(dtype=wp.int32)
 
 
 @wp.func
@@ -64,6 +65,7 @@ def render(
     active: wp.array(dtype=wp.bool),
     frames: Frames,
     points: wp.array2d(dtype=wp.vec3),
+    support: wp.array2d(dtype=wp.int32),
     roi: wp.array(dtype=wp.vec4),
     keys: wp.array2d(dtype=wp.int32),
     shifts: wp.array(dtype=wp.vec3),
@@ -73,6 +75,9 @@ def render(
     row, y, x = wp.tid()
     if not active[row]:
         return
+    # Only exposed cameras reach mark_support. Initialize their pixels here,
+    # including rejected ROI rays, instead of clearing the full graph batch.
+    support[row, y * W + x] = 0
     slot = slots[row]
     r = frames.rotations[slot]
     origin = frames.positions[slot] + r @ MOUNT_WP
@@ -119,10 +124,18 @@ def mark_support(
     points: wp.array2d(dtype=wp.vec3),
     support: wp.array2d(dtype=wp.int32),
     active: wp.array(dtype=wp.bool),
+    bounds: wp.array3d(dtype=wp.int32),
 ):
     row, y, x, side = wp.tid()
     if not active[row]:
         return
+    # Independent writes: one thread per cell, completed before index_triangles.
+    linear = (y * (W - 1) + x) * 2 + side
+    for cell in range(linear, bounds.shape[1], (W - 1) * (H - 1) * 2):
+        bounds[row, cell, 0] = 255
+        bounds[row, cell, 1] = 255
+        bounds[row, cell, 2] = 0
+        bounds[row, cell, 3] = 0
     a = y * W + x
     c = a + W + 1
     b = wp.where(side == 0, a + 1, c)
@@ -138,17 +151,25 @@ def mark_support(
 
 
 @wp.kernel
-def reset_bounds(
-    slots: wp.array(dtype=wp.int32), active: wp.array(dtype=wp.bool), frames: Frames
+def pack_bounds(
+    slots: wp.array(dtype=wp.int32),
+    active: wp.array(dtype=wp.bool),
+    bounds: wp.array3d(dtype=wp.int32),
+    frames: Frames,
 ):
-    row, cell, field = wp.tid()
+    # The atomic reductions need int32 only during construction. An empty
+    # cell has ymin=255 > ymax=0. The high byte (ymax) never sets the sign bit.
+    row, cell = wp.tid()
     if active[row]:
-        frames.bounds[slots[row], cell, field] = wp.where(field < 2, 65535, -1)
+        frames.bounds[slots[row], cell] = (
+            bounds[row, cell, 0] | (bounds[row, cell, 1] << 8)
+            | (bounds[row, cell, 2] << 16) | (bounds[row, cell, 3] << 24)
+        )
 
 
 @wp.func
-def bin_coord(x: float):
-    return wp.clamp(int(wp.floor(x * (float(BINS) / 3.0))), 0, BINS - 1)
+def bin_coord(x: float, bins: int):
+    return wp.clamp(int(wp.floor(x * (float(bins) / 3.0))), 0, bins - 1)
 
 
 @wp.kernel
@@ -157,6 +178,7 @@ def index_triangles(
     active: wp.array(dtype=wp.bool),
     points: wp.array2d(dtype=wp.vec3),
     support: wp.array2d(dtype=wp.int32),
+    bounds: wp.array3d(dtype=wp.int32),
     frames: Frames,
 ):
     row, y, x = wp.tid()
@@ -182,17 +204,17 @@ def index_triangles(
         ):
             if span <= 0.075 * 0.075 or (flat and span <= 0.22 * 0.22):
                 mask = mask | (1 << side)
-                x0 = bin_coord(wp.min(p[0], wp.min(q[0], r[0])))
-                x1 = bin_coord(wp.max(p[0], wp.max(q[0], r[0])))
-                y0 = bin_coord(wp.min(p[1], wp.min(q[1], r[1])) + 1.5)
-                y1 = bin_coord(wp.max(p[1], wp.max(q[1], r[1])) + 1.5)
+                x0 = bin_coord(wp.min(p[0], wp.min(q[0], r[0])), frames.bins)
+                x1 = bin_coord(wp.max(p[0], wp.max(q[0], r[0])), frames.bins)
+                y0 = bin_coord(wp.min(p[1], wp.min(q[1], r[1])) + 1.5, frames.bins)
+                y1 = bin_coord(wp.max(p[1], wp.max(q[1], r[1])) + 1.5, frames.bins)
                 for i in range(x0, x1 + 1):
                     for j in range(y0, y1 + 1):
-                        cell = i * BINS + j
-                        wp.atomic_min(frames.bounds, slot, cell, 0, x)
-                        wp.atomic_min(frames.bounds, slot, cell, 1, y)
-                        wp.atomic_max(frames.bounds, slot, cell, 2, x)
-                        wp.atomic_max(frames.bounds, slot, cell, 3, y)
+                        cell = i * frames.bins + j
+                        wp.atomic_min(bounds, row, cell, 0, x)
+                        wp.atomic_min(bounds, row, cell, 1, y)
+                        wp.atomic_max(bounds, row, cell, 2, x)
+                        wp.atomic_max(bounds, row, cell, 3, y)
     frames.flags[slot, y, x] = wp.uint8(mask)
 
 
@@ -214,20 +236,25 @@ def surface(frames: Frames, rays: wp.array2d(dtype=wp.vec3), slot: int, xy: wp.v
     query = horizontal(wp.vec3(xy[0] - position[0], xy[1] - position[1], 0.0), rotation)
     if query[0] < 0.0 or query[0] >= 3.0 or wp.abs(query[1]) >= 1.5:
         return float(wp.NAN)
-    cell = bin_coord(query[0]) * BINS + bin_coord(query[1] + 1.5)
+    cell = bin_coord(query[0], frames.bins) * frames.bins + bin_coord(query[1] + 1.5, frames.bins)
+    bounds = frames.bounds[slot, cell]
     best = float(-1.0e10)
     allowed = bool(False)
-    for y in range(frames.bounds[slot, cell, 1], frames.bounds[slot, cell, 3] + 1):
-        for x in range(frames.bounds[slot, cell, 0], frames.bounds[slot, cell, 2] + 1):
+    for y in range((bounds >> 8) & 255, (bounds >> 24) + 1):
+        for x in range(bounds & 255, ((bounds >> 16) & 255) + 1):
             mask = int(frames.flags[slot, y, x])
+            if mask == 0:
+                continue
+            i = y * W + x
+            a = ray_point(frames, rays, slot, i)
+            # Both triangles share this diagonal. Preserve vertex order and
+            # traversal order so ties still select the same surface.
+            diagonal = ray_point(frames, rays, slot, i + W + 1)
             for side in range(2):
                 if (mask & (1 << side)) != 0:
-                    i = y * W + x
-                    j = wp.where(side == 0, i + 1, i + W + 1)
-                    k = wp.where(side == 0, i + W + 1, i + W)
-                    a = ray_point(frames, rays, slot, i)
-                    b = ray_point(frames, rays, slot, j)
-                    c = ray_point(frames, rays, slot, k)
+                    third = ray_point(frames, rays, slot, wp.where(side == 0, i + 1, i + W))
+                    b = wp.where(side == 0, third, diagonal)
+                    c = wp.where(side == 0, diagonal, third)
                     ab, ac, offset = b - a, c - a, query - a
                     det = xy_cross(ab, ac)
                     if wp.abs(det) > 1.0e-12:
@@ -336,7 +363,10 @@ def terrain_ray_mesh(atlas, device):
 
 
 class GpuDepthSurfaces:
-    def __init__(self, atlas, slots, device):
+    def __init__(self, atlas, slots, device, *, bins=12):
+        if not isinstance(bins, int) or not 1 <= bins <= 128:
+            raise ValueError("Expected 1 to 128 spatial bins per axis")
+        self.cells = bins * bins
         self.device = torch.device(device)
         self.mesh = terrain_ray_mesh(atlas, device)
         self.rays = wp.array(
@@ -348,6 +378,7 @@ class GpuDepthSurfaces:
         self.tilts = wp.empty(0, dtype=wp.mat33, device=str(device))
         self.sigma = 0.0
         self.frames = Frames()
+        self.frames.bins = bins
         self.frames.depth = wp.empty(
             (slots, HEIGHT, WIDTH), dtype=wp.float32, device=str(device)
         )
@@ -357,7 +388,7 @@ class GpuDepthSurfaces:
             (slots, HEIGHT - 1, WIDTH - 1), dtype=wp.uint8, device=str(device)
         )
         self.frames.bounds = wp.empty(
-            (slots, 12 * 12, 4), dtype=wp.int32, device=str(device)
+            (slots, self.cells), dtype=wp.int32, device=str(device)
         )
 
     def set_noise(self, shifts, tilts, sigma):
@@ -396,7 +427,9 @@ class GpuDepthSurfaces:
             active[:, None, None], rotations, rotations_buffer[slots]
         )
         points = torch.empty((count, PIXELS, 3), device=self.device)
-        support = torch.zeros((count, PIXELS), dtype=torch.int32, device=self.device)
+        support = torch.empty((count, PIXELS), dtype=torch.int32, device=self.device)
+        scratch = torch.empty((count, self.cells, 4), dtype=torch.int32, device=self.device)
+        bounds = wp.from_torch(scratch, dtype=wp.int32)
         refs = wp.from_torch(slots, dtype=wp.int32)
         enabled = wp.from_torch(active, dtype=wp.bool)
         xyz = wp.from_torch(points, dtype=wp.vec3)
@@ -405,7 +438,7 @@ class GpuDepthSurfaces:
             wp.launch(
                 render,
                 (count, HEIGHT, WIDTH),
-                [self.mesh.id, self.rays, refs, enabled, self.frames, xyz,
+                [self.mesh.id, self.rays, refs, enabled, self.frames, xyz, flags,
                  self.full if roi is None else wp.from_torch(roi, dtype=wp.vec4),
                  self.empty_keys if keys is None else wp.from_torch(keys, dtype=wp.int32),
                  self.shifts, self.tilts, self.sigma],
@@ -414,19 +447,19 @@ class GpuDepthSurfaces:
             wp.launch(
                 mark_support,
                 (count, HEIGHT - 1, WIDTH - 1, 2),
-                [xyz, flags, enabled],
-                device=str(self.device),
-            )
-            wp.launch(
-                reset_bounds,
-                (count, 12 * 12, 4),
-                [refs, enabled, self.frames],
+                [xyz, flags, enabled, bounds],
                 device=str(self.device),
             )
             wp.launch(
                 index_triangles,
                 (count, HEIGHT - 1, WIDTH - 1),
-                [refs, enabled, xyz, flags, self.frames],
+                [refs, enabled, xyz, flags, bounds, self.frames],
+                device=str(self.device),
+            )
+            wp.launch(
+                pack_bounds,
+                (count, self.cells),
+                [refs, enabled, bounds, self.frames],
                 device=str(self.device),
             )
 
