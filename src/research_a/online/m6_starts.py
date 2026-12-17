@@ -2,6 +2,8 @@
 
 import torch
 
+from research_a.online.m6_curriculum import HARD, M6Curriculum
+
 
 class MidStride:
     def __init__(self, env):
@@ -60,6 +62,10 @@ class MidStride:
             & valid.any(1)
             & (torch.rand(len(ids), device=ids.device, generator=env.rng) < 0.30)
         )
+        if isinstance(getattr(env, "curriculum", None), M6Curriculum):
+            # Do not overwrite a difficult draw with an unrelated easier state.
+            # Hard snapshots can still replace ordinary starts.
+            use &= env.draw[1][ids] < HARD
         self.used += use.sum()
         dest = ids[use]
         src = source[use]

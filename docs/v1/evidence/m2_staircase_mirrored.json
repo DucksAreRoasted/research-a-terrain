@@ -1,0 +1,374 @@
+{
+  "checkpoint": "results/m2/staircase_axis/pilot.pt",
+  "new_checkpoint": "results/m2/staircase_mirrored/pilot.pt",
+  "rounds": 120,
+  "history_frames": 5,
+  "training_envs": 64,
+  "imagination_steps": 16,
+  "steering": {
+    "lateral_gain": 0.6,
+    "yaw_gain": 0.35,
+    "lateral_limit": 0.08
+  },
+  "world_model_unchanged": true,
+  "unchanged_world_model_tensors": 31,
+  "changed_actor_ema_tensors": [
+    "terrain_residual.weight",
+    "terrain_residual.bias"
+  ],
+  "residual_mirror_max_weight_error": 1.862645149230957e-09,
+  "protocol": {
+    "initial_y_abs_limit_m": 0.12,
+    "initial_yaw_abs_limit_deg": 12,
+    "physics_substep_ms": 2,
+    "riser_force_n": 25,
+    "tread_force_n": 35,
+    "sustained_tread_substeps": 3,
+    "straight_abs_y_limit_m": 0.1,
+    "straight_abs_yaw_limit_deg": 10,
+    "finish_line_m": 1.75
+  },
+  "summary": {
+    "before_training": {
+      "straight_on_tread_1": 0,
+      "reached_in_order": [
+        48,
+        48,
+        48,
+        42,
+        17
+      ],
+      "loaded_per_tread": [
+        48,
+        48,
+        48,
+        42,
+        21
+      ],
+      "complete": 0,
+      "falls": 41,
+      "lateral_exits": 7,
+      "mean_farthest_x_m": 1.3950720429420471,
+      "before_contact": {
+        "count": 48,
+        "median_abs_y_cm": 10.158690437674522,
+        "median_abs_yaw_deg": 36.25602149963379
+      },
+      "tread_1": {
+        "count": 48,
+        "median_abs_y_cm": 10.302375257015228,
+        "median_abs_yaw_deg": 36.29752731323242
+      }
+    },
+    "mirror_only": {
+      "straight_on_tread_1": 48,
+      "reached_in_order": [
+        48,
+        48,
+        27,
+        22,
+        16
+      ],
+      "loaded_per_tread": [
+        48,
+        48,
+        27,
+        25,
+        18
+      ],
+      "complete": 10,
+      "falls": 36,
+      "lateral_exits": 2,
+      "mean_farthest_x_m": 1.0938310623168945,
+      "before_contact": {
+        "count": 48,
+        "median_abs_y_cm": 3.8437146693468094,
+        "median_abs_yaw_deg": 0.12076190114021301
+      },
+      "tread_1": {
+        "count": 48,
+        "median_abs_y_cm": 3.810783103108406,
+        "median_abs_yaw_deg": 0.12155444175004959
+      }
+    },
+    "after_training": {
+      "straight_on_tread_1": 48,
+      "reached_in_order": [
+        48,
+        48,
+        47,
+        47,
+        44
+      ],
+      "loaded_per_tread": [
+        48,
+        48,
+        47,
+        48,
+        45
+      ],
+      "complete": 40,
+      "falls": 4,
+      "lateral_exits": 3,
+      "mean_farthest_x_m": 1.6958918571472168,
+      "before_contact": {
+        "count": 48,
+        "median_abs_y_cm": 2.4608269333839417,
+        "median_abs_yaw_deg": 0.5581110119819641
+      },
+      "tread_1": {
+        "count": 48,
+        "median_abs_y_cm": 2.4698340333998203,
+        "median_abs_yaw_deg": 0.9361797869205475
+      }
+    }
+  },
+  "by_seed": [
+    {
+      "stage": "before_training",
+      "seed": 181,
+      "episodes": 24,
+      "success": 0,
+      "falls": 20,
+      "lateral_exits": 4,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        24,
+        23,
+        12
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        24,
+        23,
+        10
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        0,
+        1,
+        13,
+        10
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.41173255443573,
+      "max_farthest_x_m": 1.664711833000183,
+      "straight_on_tread_1": 0,
+      "before_contact_count": 24,
+      "median_abs_before_contact_y_m": 0.10134285315871239,
+      "median_abs_before_contact_yaw_deg": 36.235897064208984,
+      "tread_1_count": 24,
+      "median_abs_tread_1_y_m": 0.102787796407938,
+      "median_abs_tread_1_yaw_deg": 36.27509117126465
+    },
+    {
+      "stage": "before_training",
+      "seed": 2741,
+      "episodes": 24,
+      "success": 0,
+      "falls": 21,
+      "lateral_exits": 3,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        24,
+        19,
+        9
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        24,
+        19,
+        7
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        0,
+        5,
+        12,
+        7
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.3784115314483643,
+      "max_farthest_x_m": 1.7566109895706177,
+      "straight_on_tread_1": 0,
+      "before_contact_count": 24,
+      "median_abs_before_contact_y_m": 0.10194460675120354,
+      "median_abs_before_contact_yaw_deg": 36.29545783996582,
+      "tread_1_count": 24,
+      "median_abs_tread_1_y_m": 0.10339463129639626,
+      "median_abs_tread_1_yaw_deg": 36.32075881958008
+    },
+    {
+      "stage": "mirror_only",
+      "seed": 181,
+      "episodes": 24,
+      "success": 4,
+      "falls": 20,
+      "lateral_exits": 0,
+      "x_finish_in_lane": 4,
+      "loaded_per_tread": [
+        24,
+        24,
+        13,
+        11,
+        10
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        13,
+        11,
+        8
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        11,
+        2,
+        3,
+        8
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.0745344161987305,
+      "max_farthest_x_m": 1.768194317817688,
+      "straight_on_tread_1": 24,
+      "before_contact_count": 24,
+      "median_abs_before_contact_y_m": 0.037927575409412384,
+      "median_abs_before_contact_yaw_deg": 0.12917707860469818,
+      "tread_1_count": 24,
+      "median_abs_tread_1_y_m": 0.03754968196153641,
+      "median_abs_tread_1_yaw_deg": 0.12166361883282661
+    },
+    {
+      "stage": "mirror_only",
+      "seed": 2741,
+      "episodes": 24,
+      "success": 6,
+      "falls": 16,
+      "lateral_exits": 2,
+      "x_finish_in_lane": 6,
+      "loaded_per_tread": [
+        24,
+        24,
+        14,
+        14,
+        8
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        14,
+        11,
+        8
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        10,
+        3,
+        3,
+        8
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.1131277084350586,
+      "max_farthest_x_m": 1.7590789794921875,
+      "straight_on_tread_1": 24,
+      "before_contact_count": 24,
+      "median_abs_before_contact_y_m": 0.0386213343590498,
+      "median_abs_before_contact_yaw_deg": 0.1166686974465847,
+      "tread_1_count": 24,
+      "median_abs_tread_1_y_m": 0.03828924335539341,
+      "median_abs_tread_1_yaw_deg": 0.12155444175004959
+    },
+    {
+      "stage": "after_training",
+      "seed": 181,
+      "episodes": 24,
+      "success": 19,
+      "falls": 2,
+      "lateral_exits": 2,
+      "x_finish_in_lane": 19,
+      "loaded_per_tread": [
+        24,
+        24,
+        23,
+        24,
+        22
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        23,
+        23,
+        21
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        1,
+        0,
+        2,
+        21
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.6843256950378418,
+      "max_farthest_x_m": 1.7597630023956299,
+      "straight_on_tread_1": 24,
+      "before_contact_count": 24,
+      "median_abs_before_contact_y_m": 0.024905528873205185,
+      "median_abs_before_contact_yaw_deg": 0.5581110119819641,
+      "tread_1_count": 24,
+      "median_abs_tread_1_y_m": 0.02481171488761902,
+      "median_abs_tread_1_yaw_deg": 0.8019827902317047
+    },
+    {
+      "stage": "after_training",
+      "seed": 2741,
+      "episodes": 24,
+      "success": 21,
+      "falls": 2,
+      "lateral_exits": 1,
+      "x_finish_in_lane": 21,
+      "loaded_per_tread": [
+        24,
+        24,
+        24,
+        24,
+        23
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        24,
+        24,
+        23
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        23
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.7074580192565918,
+      "max_farthest_x_m": 1.7581981420516968,
+      "straight_on_tread_1": 24,
+      "before_contact_count": 24,
+      "median_abs_before_contact_y_m": 0.023991541005671024,
+      "median_abs_before_contact_yaw_deg": 0.5573701560497284,
+      "tread_1_count": 24,
+      "median_abs_tread_1_y_m": 0.02465600799769163,
+      "median_abs_tread_1_yaw_deg": 1.0208455324172974
+    }
+  ]
+}

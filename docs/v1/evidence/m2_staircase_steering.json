@@ -1,0 +1,220 @@
+{
+  "checkpoint": "results/m2/staircase_axis/pilot.pt",
+  "lateral_gain": 0.6,
+  "yaw_gain": 0.35,
+  "lateral_limit_m_s": 0.08,
+  "yaw_rate_limit_rad_s": 1.0,
+  "control_dt_s": 0.02,
+  "straight_tread_1_max_abs_y_m": 0.1,
+  "straight_tread_1_max_abs_yaw_deg": 10,
+  "checkpoint_sha256": "344d4e89319c9819f37f1a0b3a6d35255b47decfd1f45fa39fbbfa80a1957b72",
+  "calibration_seed": 7169,
+  "summary": {
+    "fixed_command": {
+      "ordered_per_tread": [
+        48,
+        48,
+        26,
+        0,
+        0
+      ],
+      "loaded_per_tread": [
+        48,
+        48,
+        26,
+        0,
+        0
+      ],
+      "left_or_right_exit": 48,
+      "falls": 0,
+      "success": 0,
+      "straight_tread_1": 0,
+      "median_abs_first_tread_y_m": 0.1529468446969986,
+      "median_abs_first_tread_yaw_deg": 41.104122161865234,
+      "median_abs_entrance_y_m": 0.2295970693230629,
+      "median_abs_entrance_yaw_deg": 44.233755111694336,
+      "fall_after_highest_ordered_tread": {},
+      "mean_farthest_x_m": 0.7330793142318726
+    },
+    "closed_loop": {
+      "ordered_per_tread": [
+        48,
+        48,
+        48,
+        40,
+        17
+      ],
+      "loaded_per_tread": [
+        48,
+        48,
+        48,
+        40,
+        23
+      ],
+      "left_or_right_exit": 7,
+      "falls": 41,
+      "success": 0,
+      "straight_tread_1": 0,
+      "median_abs_first_tread_y_m": 0.10421035438776016,
+      "median_abs_first_tread_yaw_deg": 36.32085609436035,
+      "median_abs_entrance_y_m": 0.1723196730017662,
+      "median_abs_entrance_yaw_deg": 39.790687561035156,
+      "fall_after_highest_ordered_tread": {
+        "4": 22,
+        "5": 14,
+        "3": 5
+      },
+      "mean_farthest_x_m": 1.383709192276001
+    }
+  },
+  "by_seed": [
+    {
+      "mode": "fixed_command",
+      "seed": 181,
+      "episodes": 24,
+      "success": 0,
+      "falls": 0,
+      "lateral_exits": 24,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        15,
+        0,
+        0
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        15,
+        0,
+        0
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        9,
+        15,
+        0,
+        0
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 0.7360126972198486,
+      "max_farthest_x_m": 0.8906558752059937,
+      "straight_on_tread_1": 0,
+      "median_abs_tread_1_y_m": 0.15297814458608627,
+      "median_abs_tread_1_yaw_deg": 41.034597396850586
+    },
+    {
+      "mode": "fixed_command",
+      "seed": 2741,
+      "episodes": 24,
+      "success": 0,
+      "falls": 0,
+      "lateral_exits": 24,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        11,
+        0,
+        0
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        11,
+        0,
+        0
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        13,
+        11,
+        0,
+        0
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 0.7301459312438965,
+      "max_farthest_x_m": 0.9117016792297363,
+      "straight_on_tread_1": 0,
+      "median_abs_tread_1_y_m": 0.15288902074098587,
+      "median_abs_tread_1_yaw_deg": 41.134559631347656
+    },
+    {
+      "mode": "closed_loop",
+      "seed": 181,
+      "episodes": 24,
+      "success": 0,
+      "falls": 20,
+      "lateral_exits": 4,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        24,
+        22,
+        12
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        24,
+        22,
+        10
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        0,
+        2,
+        12,
+        10
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.3870501518249512,
+      "max_farthest_x_m": 1.6320348978042603,
+      "straight_on_tread_1": 0,
+      "median_abs_tread_1_y_m": 0.10406877472996712,
+      "median_abs_tread_1_yaw_deg": 36.22888946533203
+    },
+    {
+      "mode": "closed_loop",
+      "seed": 2741,
+      "episodes": 24,
+      "success": 0,
+      "falls": 21,
+      "lateral_exits": 3,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        24,
+        18,
+        11
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        24,
+        18,
+        7
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        0,
+        6,
+        11,
+        7
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 1.3803682327270508,
+      "max_farthest_x_m": 1.5749061107635498,
+      "straight_on_tread_1": 0,
+      "median_abs_tread_1_y_m": 0.10474527254700661,
+      "median_abs_tread_1_yaw_deg": 36.35844612121582
+    }
+  ]
+}

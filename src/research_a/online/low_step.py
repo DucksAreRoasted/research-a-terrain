@@ -130,16 +130,24 @@ class StepActor(ColdActor):
         self.scan_width = {"H": 102, "HC": 200, "HV": 200, "HVA": 298}[config.get("representation", "H")]
         if self.recipe:
             self.extra_norm = RunningNorm(self.scan_width)
+        self.anticipate = config.get("anticipate", False)
+        self.m8 = config.get("m8", False) or self.anticipate
+        if self.anticipate and not (config.get("btp") and config.get("representation") == "HC"):
+            raise ValueError("Anticipation needs HC foot windows and BTP")
         self.btp_head = None
         if config.get("btp"):
             from research_a.online.btp import WIDTH
             if not (self.single_frame and self.fused and self.tgi_feedback and config.get("representation", "H") in ("H", "HC")):
                 raise ValueError("BTP requires the single-frame TGI H or HC actor")
-            self.btp_head = nn.Sequential(
-                nn.Linear(99 + WIDTH, 96), nn.ELU(), nn.Linear(96, 29)
-            )
-            nn.init.zeros_(self.btp_head[-1].weight)
-            nn.init.zeros_(self.btp_head[-1].bias)
+            if self.anticipate:
+                from research_a.online.anticipation import SupportForecast
+                self.btp_head = SupportForecast()
+            else:
+                self.btp_head = nn.Sequential(
+                    nn.Linear(424 if self.m8 else 99 + WIDTH, 96), nn.ELU(), nn.Linear(96, 29)
+                )
+                nn.init.zeros_(self.btp_head[-1].weight)
+                nn.init.zeros_(self.btp_head[-1].bias)
         self.rising_edge = config.get("rising_edge", False)
         self.directed_reward = config.get("directed_reward", config.get("terrain_adapter", False))
         self.correction_limit = config.get("correction_limit", 1.)
@@ -164,6 +172,11 @@ class StepActor(ColdActor):
             nn.init.constant_(self.gate.bias, -4.59511985)  # logit(0.01)
             return
         if self.fused:
+            if self.anticipate:
+                from research_a.online.anticipation import ACTOR_INPUT
+                self.net[0] = nn.Linear(ACTOR_INPUT, self.net[0].out_features)
+                self.terrain_residual = None
+                return
             first = self.net[0]
             self.net[0] = nn.Linear((99 if self.single_frame else first.in_features) + (self.scan_width if self.tgi_feedback else 70), first.out_features)
             if not config.get("course_legacy_skip", False):
@@ -212,11 +225,19 @@ class StepActor(ColdActor):
         base = self.net(torch.cat((x[:, :-102], torch.zeros_like(patch)), 1))
         return base + gate * self.correction_limit * (self.adapt(features)/self.correction_limit).tanh()
 
-    def mean(self, history, mask, command, terrain):
+    def mean(self, history, mask, command, terrain, motion=None):
         if self.fused:
             if self.btp_head is not None:
                 base = self.encode(history, mask, command, terrain[:, :self.scan_width])
-                features = torch.cat((base[:, :99], terrain[:, self.scan_width:]), 1)
+                if self.m8:
+                    from research_a.online.m8 import joint_input
+                    if motion is None:
+                        raise ValueError("M8 requires causal leg motion history")
+                    features = joint_input(base, terrain[:, self.scan_width:], motion)
+                else:
+                    features = torch.cat((base[:, :99], terrain[:, self.scan_width:]), 1)
+                if self.anticipate:
+                    return self.net(self.btp_head(features))
                 return self.predict(base) + self.btp_head(features)
             mean = self.predict(self.encode(history, mask, command, terrain))
             return mean if self.terrain_residual is None else mean + self.terrain_residual(terrain)

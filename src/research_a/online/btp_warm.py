@@ -25,6 +25,8 @@ def read_weights(filename, run):
         if (key == "depth_cache_frames" and run.get("representation") == "HC"
                 and run[key] >= saved[key] >= 40):
             continue
+        if run.get("m8_pilot") and key in ("envs", "batch", "actor_batch", "fpm_batch") and run[key] <= saved[key]:
+            continue
         if key == "actor_batch" and run.get("m6") and 1024 <= run[key] <= saved[key]:
             continue
         if key == "replay_geometry" and run.get("m6") and saved.get("m5") and not saved.get("m6"):
@@ -75,6 +77,10 @@ def restore_networks(state, model, policy, depth):
     modules = dict(model=model, actor=policy.actor, ema=policy.ema, critic=policy.critic,
                    fpm=depth.predictor, btp=depth.btp)
     for name, module in modules.items():
-        module.load_state_dict(state[name], strict=True)
+        saved = state[name]
+        if name=="model" and hasattr(module,"support_head") and not state["config"].get("wm_multi_support"):
+            # This is the only new submodule when transferring M6 to M7.2.
+            saved = {**{"support_head."+k:v.cpu() for k,v in module.support_head.state_dict().items()}, **saved}
+        module.load_state_dict(saved, strict=True)
         for key, value in module.state_dict().items():
-            torch.testing.assert_close(value.cpu(), state[name][key], rtol=0, atol=0)
+            torch.testing.assert_close(value.cpu(), saved[key], rtol=0, atol=0)

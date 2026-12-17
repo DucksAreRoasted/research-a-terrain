@@ -114,13 +114,13 @@ class Roam:
         cp = torch.load(weights, map_location="cpu", weights_only=True)
         self.step = cp["round"]
         cfg = cp["config"]
-        self.version = "M6" if cfg.get("m6") else "M5"
+        self.version = "M8" if cfg.get("m8") else "M6" if cfg.get("m6") else "M5"
         if not (cfg.get("m5") and cp["fpm_active"]):
             raise ValueError("Select M5 weights with active FPM")
         self.device = "cuda:0"
         self.actor, body = load_policy(cp, self.device)
         self.atlas = atlas = make_map(classic, m6_map)
-        self.model = m = flat_model(terrain=atlas, ground_plane=False)
+        self.model = m = flat_model(terrain=atlas, ground_plane=False, foot_sensors=self.actor.m8)
         m.opt.iterations = 20
         m.opt.ls_iterations = 50
         self.data = mj.MjData(m)
@@ -178,6 +178,10 @@ class Roam:
         self.episode.add_(1)
         self.age.zero_()
         self.history.zero_()
+        if self.actor.m8:
+            self.motion = self.history.new_zeros(1, 5, 10)
+            self.load = self.history.new_zeros(1, 2)
+            self.load_start = int(m.sensor("left_ground_force").adr[0]) + 2
         self.command = np.zeros(3)
         self.paused = True
         self.fallen = False
@@ -203,10 +207,21 @@ class Roam:
         obs = proprioception(raw, self.joints.default, self.target)
         self.history = torch.cat((self.history[:, 1:], obs[:, None]), 1)
         scan = self.sensor.observe(raw, self.age, self.episode, self.tick, command=cmd)
-        mean = self.actor.mean(self.history, self.age[:, None] >= self.lag, cmd, scan)
+        if self.actor.m8:
+            from research_a.online.m8 import push
+            self.motion = push(self.motion, obs[:, 38:67], self.load)
+        mean = self.actor.mean(self.history, self.age[:, None] >= self.lag, cmd, scan,
+                               getattr(self, "motion", None))
         self.target = self.joints.targets(self.actor.transform(mean).clamp(-10, 10))
         d.ctrl[:] = self.joints.controls(self.target)[0].cpu().numpy()
-        mj.mj_step(m, d, nstep=CONTROL_DECIMATION)
+        if self.actor.m8:
+            loads = np.zeros(2)
+            for _ in range(CONTROL_DECIMATION):
+                mj.mj_step(m, d)
+                loads += np.abs(d.sensordata[self.load_start:self.load_start+4:3])
+            self.load.copy_(torch.from_numpy(loads / CONTROL_DECIMATION)[None])
+        else:
+            mj.mj_step(m, d, nstep=CONTROL_DECIMATION)
         self.age.add_(1)
         self.tick += 1
         self.distance += float(np.linalg.norm(d.qpos[:2] - old))

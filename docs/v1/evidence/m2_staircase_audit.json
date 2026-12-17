@@ -1,0 +1,252 @@
+{
+  "replay_seed_results": {
+    "181": {
+      "episodes": 24,
+      "legacy_x_pass": 8,
+      "on_tread_pass": 0,
+      "falls": 16,
+      "positive_y_exits": 24
+    },
+    "2741": {
+      "episodes": 24,
+      "legacy_x_pass": 12,
+      "on_tread_pass": 0,
+      "falls": 12,
+      "positive_y_exits": 24
+    }
+  },
+  "comparison": {
+    "legacy_x_pass": {
+      "count": 20,
+      "exit_median_x_m": 0.4382915496826172,
+      "exit_median_yaw_deg": 15.30857801437378,
+      "final_median_x_m": 1.7547144293785095,
+      "final_median_y_m": 1.067411184310913,
+      "final_median_pelvis_z_m": 0.7602848410606384,
+      "median_gap_last_hit_to_fall_ms": null,
+      "fall_forward_section_counts": {},
+      "levels": [
+        {
+          "level": 1,
+          "hit": 20,
+          "hit_foot": {
+            "left": 20
+          },
+          "hit_phase": {
+            "stance": 20
+          },
+          "median_toe_clearance_at_hit_mm": 14.699146270751953,
+          "median_contact_relative_to_crest_mm": -3.6404500156640984,
+          "min_toe_clearance_near_riser_median_mm": 26.11930274963379,
+          "supported": 20,
+          "median_first_support_coverage": 0.26666666666666666
+        },
+        {
+          "level": 2,
+          "hit": 17,
+          "hit_foot": {
+            "right": 17
+          },
+          "hit_phase": {
+            "touchdown": 13,
+            "late_swing": 1,
+            "stance": 3
+          },
+          "median_toe_clearance_at_hit_mm": -2.276167392730713,
+          "median_contact_relative_to_crest_mm": -0.2712410688400224,
+          "min_toe_clearance_near_riser_median_mm": -4.002250671386719,
+          "supported": 20,
+          "median_first_support_coverage": 0.2
+        },
+        {
+          "level": 3,
+          "hit": 7,
+          "hit_foot": {
+            "right": 7
+          },
+          "hit_phase": {
+            "mid_swing": 1,
+            "early_swing": 4,
+            "late_swing": 2
+          },
+          "median_toe_clearance_at_hit_mm": -67.10671997070312,
+          "median_contact_relative_to_crest_mm": -44.826694130897515,
+          "min_toe_clearance_near_riser_median_mm": -62.28858184814453,
+          "supported": 1,
+          "median_first_support_coverage": 0.2
+        },
+        {
+          "level": 4,
+          "hit": 0,
+          "hit_foot": {},
+          "hit_phase": {},
+          "median_toe_clearance_at_hit_mm": null,
+          "median_contact_relative_to_crest_mm": null,
+          "min_toe_clearance_near_riser_median_mm": null,
+          "supported": 0,
+          "median_first_support_coverage": null
+        },
+        {
+          "level": 5,
+          "hit": 0,
+          "hit_foot": {},
+          "hit_phase": {},
+          "median_toe_clearance_at_hit_mm": null,
+          "median_contact_relative_to_crest_mm": null,
+          "min_toe_clearance_near_riser_median_mm": null,
+          "supported": 0,
+          "median_first_support_coverage": null
+        }
+      ]
+    },
+    "falls": {
+      "count": 28,
+      "exit_median_x_m": 0.4970279633998871,
+      "exit_median_yaw_deg": 14.45526123046875,
+      "final_median_x_m": 1.185664713382721,
+      "final_median_y_m": 0.8704875707626343,
+      "final_median_pelvis_z_m": 0.5093093812465668,
+      "median_gap_last_hit_to_fall_ms": 451.0,
+      "fall_forward_section_counts": {
+        "4": 19,
+        "5": 6,
+        "3": 3
+      },
+      "levels": [
+        {
+          "level": 1,
+          "hit": 28,
+          "hit_foot": {
+            "left": 28
+          },
+          "hit_phase": {
+            "stance": 24,
+            "touchdown": 4
+          },
+          "median_toe_clearance_at_hit_mm": 15.07938289642334,
+          "median_contact_relative_to_crest_mm": -3.771347403526304,
+          "min_toe_clearance_near_riser_median_mm": 25.875154495239258,
+          "supported": 28,
+          "median_first_support_coverage": 0.26666666666666666
+        },
+        {
+          "level": 2,
+          "hit": 17,
+          "hit_foot": {
+            "right": 17
+          },
+          "hit_phase": {
+            "late_swing": 11,
+            "touchdown": 2,
+            "stance": 4
+          },
+          "median_toe_clearance_at_hit_mm": -17.51573371887207,
+          "median_contact_relative_to_crest_mm": -1.6793113946914628,
+          "min_toe_clearance_near_riser_median_mm": -22.559255599975586,
+          "supported": 28,
+          "median_first_support_coverage": 0.26666666666666666
+        },
+        {
+          "level": 3,
+          "hit": 21,
+          "hit_foot": {
+            "right": 21
+          },
+          "hit_phase": {
+            "touchdown": 9,
+            "early_swing": 3,
+            "late_swing": 6,
+            "stance": 3
+          },
+          "median_toe_clearance_at_hit_mm": -58.036258697509766,
+          "median_contact_relative_to_crest_mm": -33.38082909584045,
+          "min_toe_clearance_near_riser_median_mm": -62.569679260253906,
+          "supported": 9,
+          "median_first_support_coverage": 0.2
+        },
+        {
+          "level": 4,
+          "hit": 0,
+          "hit_foot": {},
+          "hit_phase": {},
+          "median_toe_clearance_at_hit_mm": null,
+          "median_contact_relative_to_crest_mm": null,
+          "min_toe_clearance_near_riser_median_mm": null,
+          "supported": 0,
+          "median_first_support_coverage": null
+        },
+        {
+          "level": 5,
+          "hit": 0,
+          "hit_foot": {},
+          "hit_phase": {},
+          "median_toe_clearance_at_hit_mm": null,
+          "median_contact_relative_to_crest_mm": null,
+          "min_toe_clearance_near_riser_median_mm": null,
+          "supported": 0,
+          "median_first_support_coverage": null
+        }
+      ]
+    }
+  },
+  "matched_world_model": {
+    "retained_windows": 93,
+    "candidate_windows": 125,
+    "teacher": {
+      "riser": {
+        "window_f1": 0.85,
+        "frame_f1": 0.48660714285714285,
+        "onset_absolute_error_ms_median": 20.0,
+        "paired_onsets": 68
+      },
+      "support": {
+        "window_f1": 1.0,
+        "frame_f1": 0.8803738317757009,
+        "onset_absolute_error_ms_median": 20.0,
+        "paired_onsets": 93
+      },
+      "final_foot_z_mae_mm": 1.9940949505375278
+    },
+    "rollout": {
+      "riser": {
+        "window_f1": 0.8711656441717791,
+        "frame_f1": 0.5373134328358209,
+        "onset_absolute_error_ms_median": 20.0,
+        "paired_onsets": 71
+      },
+      "support": {
+        "window_f1": 1.0,
+        "frame_f1": 0.8863636363636364,
+        "onset_absolute_error_ms_median": 20.0,
+        "paired_onsets": 93
+      },
+      "final_foot_z_mae_mm": 6.261090455516692
+    }
+  },
+  "protocol": {
+    "checkpoint": "results/m2/staircase_pilot/pilot.pt",
+    "control_ms": 20,
+    "contact_ms": 2,
+    "front_threshold_n": 25,
+    "top_load_threshold_n": 35,
+    "min_sustained_substeps": 3,
+    "tread_half_width_m": 0.6,
+    "legacy_finish_x_m": 1.75,
+    "model_event_probability_threshold": 0.5
+  },
+  "original_legacy_counts": {
+    "181": 7,
+    "2741": 9
+  },
+  "plain_replay_legacy_counts": {
+    "181": 8,
+    "2741": 10
+  },
+  "positive_lateral_exits_before_third_riser": 47,
+  "falls_outside_treads": 28,
+  "median_pelvis_before_first_contact": {
+    "x_m": -0.15263794362545013,
+    "y_m": 0.15228664875030518,
+    "yaw_deg": 19.965383529663086
+  }
+}

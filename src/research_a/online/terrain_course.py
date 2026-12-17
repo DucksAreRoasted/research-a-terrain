@@ -355,7 +355,9 @@ class TerrainG1(FlatG1):
                 self.velocity_goal = self.qpos.new_zeros(n, 2)
             else:
                 from research_a.online.continuous_course import ContinuousCurriculum, local_starts, capsule_probes
-                self.curriculum = ContinuousCurriculum(
+                from research_a.online.m6_curriculum import M6Curriculum
+                course = M6Curriculum if config.get("hard_course") else ContinuousCurriculum
+                self.curriculum = course(
                     atlas, self.device, flat_only=config.get("flat_only", False)
                 )
                 probes = None

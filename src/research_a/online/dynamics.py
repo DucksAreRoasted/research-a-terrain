@@ -152,9 +152,18 @@ class ContactDynamics(DynamicsMLP):
             "moment_arm", torch.tensor([SOLE_HALF[1], SOLE_HALF[0], 0.02])
         )
 
-    def forward(self, state, geo, target, previous, *, extra_force=None):
+    def forward(
+        self, state, geo, target, previous, *, extra_force=None, return_moment=False, support=None
+    ):
         x = geo.features(state, target, previous)
-        output = self.net((x - self.x_mean) / self.x_scale)
+        features = (x - self.x_mean) / self.x_scale
+        if support is None:
+            output = self.net(features)
+        else:
+            for layer in self.net[:-1]:
+                features=layer(features)
+            support.append(self.support_head(features))
+            output=self.net[-1](features)
         free, sole, response = output.split((70, 14, 70 * 18), -1)
         sole = sole.unflatten(-1, (2, 7))
         p, r, q = state[:3]
@@ -203,7 +212,10 @@ class ContactDynamics(DynamicsMLP):
         )
         normalized = free + mv(response.unflatten(-1, (70, 18)), wrench)
         delta = normalized * self.y_scale + self.y_mean
-        return delta, torch.logit(loaded.clamp(1e-5, 1 - 1e-5)), force
+        logits = torch.logit(loaded.clamp(1e-5, 1 - 1e-5))
+        if return_moment:
+            return delta, logits, force, moment
+        return delta, logits, force
 
 
 def dynamics_step(model, geo, state, target, previous, *, with_force=False):
@@ -221,13 +233,36 @@ def dynamics_step(model, geo, state, target, previous, *, with_force=False):
     return advance(state, out[:, :70]), out, force
 
 
-def predict(model, geo, initial, targets, previous, *, forces=None, trajectory=None):
+def predict(
+    model,
+    geo,
+    initial,
+    targets,
+    previous,
+    *,
+    forces=None,
+    trajectory=None,
+    moments=None,
+    support=None,
+):
     state = unpack(initial)
     outputs = []
     for target in targets.unbind(1):
-        state, out, force = dynamics_step(
-            model, geo, state, target, previous, with_force=forces is not None
-        )
+        if support is not None and not support:
+            delta, logits, force = model(state, geo, target, previous, support=support)
+            out = torch.cat((delta, logits), -1)
+            state = advance(state, delta)
+        elif moments is None:
+            state, out, force = dynamics_step(
+                model, geo, state, target, previous, with_force=forces is not None
+            )
+        else:
+            delta, logits, force, moment = model(
+                state, geo, target, previous, return_moment=True
+            )
+            moments.append(moment)
+            out = torch.cat((delta, logits), -1)
+            state = advance(state, delta)
         if forces is not None:
             forces.append(force)
         outputs.append(out)
@@ -298,7 +333,18 @@ def successor_residual(trajectory, labels):
     return error.reshape(*labels.shape[:2], 70)
 
 
-def objective(model, geo, batch, *, diagnostics=None, error_target="delta"):
+def objective(
+    model,
+    geo,
+    batch,
+    *,
+    diagnostics=None,
+    error_target="delta",
+    contact_joint=False,
+    contact_variant="joint",
+    teacher=None,
+    motion="off",
+):
     states = batch["state"]
     if states.shape[1:] != (HORIZON + 1, 71) or batch["target"].shape != (
         len(states),
@@ -309,6 +355,18 @@ def objective(model, geo, batch, *, diagnostics=None, error_target="delta"):
     forces = [] if isinstance(model, (ForceDynamics, ContactDynamics)) else None
     if error_target not in ("delta", "delta_floor", "successor"):
         raise ValueError(f"Unknown dynamics objective {error_target}")
+    if motion not in ("off", "relative", "transfer", "multi") or (
+        contact_joint and motion != "off"
+    ):
+        raise ValueError("Choose one contact supervision mode")
+    if (contact_joint or motion != "off") and (
+        not isinstance(model, ContactDynamics) or error_target != "successor"
+    ):
+        raise ValueError(
+            "Joint contact labels require ContactDynamics and successor loss"
+        )
+    support = [] if motion=="multi" else None
+    moments = [] if contact_joint else None
     trajectory = [] if error_target == "successor" else None
     out, end = predict(
         model,
@@ -318,6 +376,8 @@ def objective(model, geo, batch, *, diagnostics=None, error_target="delta"):
         batch["previous"][:, 0],
         forces=forces,
         trajectory=trajectory,
+        moments=moments,
+        support=support,
     )
     error = (
         out[:, :, :70] - deltas(states)
@@ -326,13 +386,19 @@ def objective(model, geo, batch, *, diagnostics=None, error_target="delta"):
     )
     scale = model.y_scale
     if error_target != "delta":
-        floor = scale.new_tensor(
-            [0.003] * 3
-            + [0.005] * 3
-            + [0.02] * 3
-            + [0.05] * 3
-            + [0.003] * 29
-            + [0.05] * 29
+        # Construct on device so eager CUDA graph capture needs no host copy.
+        floor = torch.cat(
+            [
+                scale.new_full((n,), minimum)
+                for n, minimum in (
+                    (3, 0.003),
+                    (3, 0.005),
+                    (3, 0.02),
+                    (3, 0.05),
+                    (29, 0.003),
+                    (29, 0.05),
+                )
+            ]
         )
         scale = torch.maximum(scale, floor)
     mse = (error / scale).square().mean()
@@ -353,6 +419,53 @@ def objective(model, geo, batch, *, diagnostics=None, error_target="delta"):
             .mean()
         )
         loss = loss + 0.5 * force_loss
+        if motion != "off":
+            from research_a.online.contact_objective import motion_terms
+
+            terms = motion_terms(
+                predicted,
+                actual,
+                error,
+                batch["load_prefix"],
+                transfer=motion in ("transfer","multi"),
+            )
+            if support is not None:
+                from research_a.online.multisupport import future_loss
+                terms["future_loss"]=future_loss(support[0],batch)
+            loss = loss + sum(terms.values())
+            if diagnostics is not None:
+                diagnostics.update({k: v.detach().item() for k, v in terms.items()})
+        if contact_joint:
+            from research_a.online.contact_objective import joint_terms
+
+            terms = joint_terms(
+                predicted,
+                torch.stack(moments, 1),
+                error,
+                batch["impulse"],
+                batch["strike"],
+                variant=contact_variant,
+                risk=batch.get("risk"),
+            )
+            if teacher is not None:
+                # Compare multi-step successors in the same measured coordinate frame.
+                with torch.no_grad():
+                    path = []
+                    predict(
+                        teacher,
+                        geo,
+                        states[:, 0],
+                        batch["target"],
+                        batch["previous"][:, 0],
+                        trajectory=path,
+                    )
+                    reference = successor_residual(path, states[:, 1:])
+                terms["retention_loss"] = (
+                    0.5 * ((error - reference) / scale).square().mean()
+                )
+            loss = loss + sum(terms.values())
+            if diagnostics is not None:
+                diagnostics.update({k: v.detach().item() for k, v in terms.items()})
         if diagnostics is not None:
             error = predicted.detach() - actual
             hits = predicted.detach().norm(dim=-1) > 450
@@ -378,6 +491,9 @@ def new_model(device, config=None):
     encoding, contact = versions(config)
     if config.get("contact_impulse"):
         model = ContactDynamics(inputs=128 + WIDTH[encoding])
+        if config.get("wm_multi_support"):
+            from research_a.online.multisupport import CHANNELS,HORIZON
+            model.support_head=torch.nn.Linear(model.net[-1].in_features,CHANNELS*HORIZON)
         if config.get("tgi_cold"):
             from research_a.online.normalization import RunningNorm
 
@@ -414,12 +530,14 @@ def optimizers(module, lr=2e-4):
     )
 
 
-def training_losses(model, geo, batch, *, error_target="delta"):
-    loss, mse, bce, _, _ = objective(model, geo, batch, error_target=error_target)
+def training_losses(model, geo, batch, *, error_target="delta", motion="off"):
+    loss, mse, bce, _, _ = objective(
+        model, geo, batch, error_target=error_target, motion=motion
+    )
     return loss, mse.detach(), bce.detach()
 
 
-def update(model, geo, opts, batch, *, loss_fn=training_losses, cuda_graph=False):
+def update(model, geo, opts, batch, *, loss_fn=training_losses, cuda_graph=False, auxiliary=None):
     for opt in opts:
         opt.zero_grad(set_to_none=True)
     # Triton finalizers can attempt to unload CUDA modules if cyclic GC
@@ -438,6 +556,8 @@ def update(model, geo, opts, batch, *, loss_fn=training_losses, cuda_graph=False
     finally:
         if restore_gc:
             gc.enable()
+    if auxiliary is not None:
+        auxiliary.merge()
     norm = torch.nn.utils.clip_grad_norm_(
         model.parameters(), 1.0, error_if_nonfinite=True
     )

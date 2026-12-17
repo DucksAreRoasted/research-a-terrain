@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from research_a.online import btp_routes
@@ -65,7 +66,8 @@ def test_m6_course():
                 assert part.top[:, 2].min() > part.bottom
 
 
-def test_only_restore_full_midstride_and_keep_route_phase():
+@pytest.mark.parametrize("protected", [False, True])
+def test_only_restore_full_midstride_and_keep_route_phase(protected):
     from types import SimpleNamespace
 
     from research_a.online.m6_starts import MidStride
@@ -98,12 +100,21 @@ def test_only_restore_full_midstride_and_keep_route_phase():
     saved[:, -1] = 126 * 0.02
     pool = MidStride(env)
     pool.capture(env, torch.ones(n, 2, dtype=torch.bool), ids < 0)
+    if protected:
+        from research_a.online.continuous_course import expand_specs
+        from research_a.online.m6_curriculum import M6Curriculum
+
+        specs = list(expand_specs(stage_specs("D", "train", [11], m6=True)))
+        env.curriculum = M6Curriculum(SimpleNamespace(specs=specs), "cpu")
+        env.draw[1] = torch.where(ids < 64, 12, 16)
     env.ctrl.zero_()
     env.qvel.zero_()
     pool.restore(env, ids)
     taken = env.draw[3]
     assert 0 < pool.used == taken.sum()
     assert not taken[env.omni].any()
+    if protected:
+        assert not taken[64:].any()
     assert (env.qvel[taken, 0] == 0.31).all()
     assert pool.contacts[taken].all()
     state = (env.qpos[:, :3], torch.eye(3).expand(n, -1, -1))

@@ -272,8 +272,9 @@ def style(m, classic):
             if tile % 6 == 4 and j > 2:
                 c -= 0.16
         m.geom_rgba[i, :3] = c
-    m.light_diffuse[1] = 0.12
-    m.light_castshadow[1] = False
+    if m.nlight > 1:
+        m.light_diffuse[1] = 0.12
+        m.light_castshadow[1] = False
     m.vis.headlight.ambient[:] = 0.36
     m.vis.headlight.diffuse[:] = 0.37
     m.vis.headlight.specular[:] = 0.04

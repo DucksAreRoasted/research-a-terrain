@@ -85,6 +85,7 @@ class Collector:
         self.replay = OnlineReplay(n, env.device, capacity)
         self.generator = torch.Generator(device=env.device).manual_seed(seed)
         self.history = env.qpos.new_zeros(n, HISTORY, FRAME)
+        self.motion = env.qpos.new_zeros(n, 5, 10) if getattr(actor, "m8", False) else None
         self.command = env.qpos.new_zeros(n, 3)
         self.flat_reward = None
         self.course = course
@@ -177,10 +178,20 @@ class Collector:
                                                      **({"command": self.command} if cold is not None or getattr(e, "unified_c", False) else {}))
                     if getattr(self.depth, "record_versions", False):
                         extras["fpm_version"] = torch.full_like(e.steps, self.depth.fpm_version)
+                    if getattr(self.depth, "feedback_scan", False):
+                        # Keep WM conditioning separate from the actor depth cache.
+                        extras["feedback_scan"] = terrain
                     if getattr(self.depth, "record_windows", False):
                         extras["terrain_observation"] = terrain
                 if self.policy_inputs is None:
-                    mean = self.actor.mean(self.history, mask, self.command, terrain)
+                    if self.motion is not None:
+                        from research_a.online.m8 import push
+                        load = e.loads.mean(1).masked_fill(e.steps[:, None] == 0, 0)
+                        self.motion = push(self.motion, frame[:, 38:67], load)
+                        extras["motion_frame"] = self.motion[:, -1]
+                        mean = self.actor.mean(self.history, mask, self.command, terrain, self.motion)
+                    else:
+                        mean = self.actor.mean(self.history, mask, self.command, terrain)
                 else:
                     inputs = self.actor.encode(self.history, mask, self.command, terrain)
                     mean = self.actor.predict(inputs)
@@ -276,6 +287,8 @@ class Collector:
             if ids.numel():
                 e.reset(ids)
                 self.history[ids] = 0
+                if self.motion is not None:
+                    self.motion[ids] = 0
                 recovery = getattr(e, "recovery_starts", None)
                 self.active[ids] = recovery.contacts[ids] if recovery is not None else False
                 if self.midstride is not None:

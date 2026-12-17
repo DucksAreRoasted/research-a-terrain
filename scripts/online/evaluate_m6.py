@@ -88,6 +88,7 @@ def omni(cp, trials, seed):
 
     read = sensor.surfaces.read
     sensor.surfaces.read = no_history
+    motion = history.new_zeros(n, 5, 10) if actor.m8 else None
     for tick in range(400):
         raw = e.state()
         obs = proprioception(raw, e.joints.default, e.joints.from_controls(e.ctrl))
@@ -99,7 +100,10 @@ def omni(cp, trials, seed):
         cmd = torch.cat((speed, torch.zeros_like(speed[:, :1])), 1)
         info = {}
         scan = sensor.observe(raw, e.steps, e.episode, tick, command=cmd, details=info)
-        mean = actor.mean(history, e.steps[:, None] >= lag, cmd, scan)
+        if actor.m8:
+            from research_a.online.m8 import push
+            motion = push(motion, obs[:, 38:67], e.loads.mean(1).masked_fill(e.steps[:, None] == 0, 0))
+        mean = actor.mean(history, e.steps[:, None] >= lag, cmd, scan, motion)
         raw2, _, failed, done = e.step(actor.transform(mean).clamp(-10, 10))
         alive &= ~(failed | done)
         st = unpack(raw2)
@@ -113,6 +117,8 @@ def omni(cp, trials, seed):
             e.reset(ids)
             e.qpos[ids, :2] = 4
             history[ids] = 0
+            if actor.m8:
+                motion[ids] = 0
     data = torch.stack(log).cpu().reshape(400, 2, len(DIRECTIONS), trials, 4)
     assert not data[:, 1, :, :, 2].any()
     results = {}

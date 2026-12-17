@@ -181,6 +181,8 @@ class OnlineReplay:
             }
             terminal = self.data["next_state"][slots[:, -1], env]
             out["state"] = torch.cat((out["state"], terminal[:, None]), 1)
+        if starts_only and "motion_frame" in self.data:
+            out["motion"] = self.data["motion_frame"][past, rows].masked_fill(~mask[..., None], 0)
         history = self.data["frame"][past, rows]
         out.update(
             history=history.masked_fill(~mask[..., None], 0),

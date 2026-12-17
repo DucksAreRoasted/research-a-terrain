@@ -1,0 +1,185 @@
+{
+  "checkpoint": "results/m2/staircase_pilot/pilot.pt",
+  "short_train_rounds": 120,
+  "train_envs": 64,
+  "imagination_horizon": 16,
+  "actor_history": 5,
+  "world_model_exactly_equal": true,
+  "changed_ema_tensors": [
+    "terrain_residual.weight",
+    "terrain_residual.bias"
+  ],
+  "completion": {
+    "min_support_n": 35,
+    "min_consecutive_substeps": 3,
+    "substep_ms": 2,
+    "finish_x_m": 1.75,
+    "max_abs_y_m": 0.6
+  },
+  "summary_by_seed": [
+    {
+      "stage": "before_training",
+      "seed": 181,
+      "episodes": 24,
+      "success": 0,
+      "falls": 0,
+      "lateral_exits": 24,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        5,
+        0,
+        0
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        5,
+        0,
+        0
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        19,
+        5,
+        0,
+        0
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 0.4941609799861908,
+      "max_farthest_x_m": 0.6785653233528137
+    },
+    {
+      "stage": "before_training",
+      "seed": 2741,
+      "episodes": 24,
+      "success": 0,
+      "falls": 0,
+      "lateral_exits": 24,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        5,
+        0,
+        0
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        5,
+        0,
+        0
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        19,
+        5,
+        0,
+        0
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 0.47101444005966187,
+      "max_farthest_x_m": 0.605812132358551
+    },
+    {
+      "stage": "after_training",
+      "seed": 181,
+      "episodes": 24,
+      "success": 0,
+      "falls": 0,
+      "lateral_exits": 24,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        13,
+        1,
+        0
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        13,
+        1,
+        0
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        11,
+        12,
+        1,
+        0
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 0.7265071868896484,
+      "max_farthest_x_m": 0.8906159400939941
+    },
+    {
+      "stage": "after_training",
+      "seed": 2741,
+      "episodes": 24,
+      "success": 0,
+      "falls": 0,
+      "lateral_exits": 24,
+      "x_finish_in_lane": 0,
+      "loaded_per_tread": [
+        24,
+        24,
+        10,
+        0,
+        0
+      ],
+      "reached_in_order": [
+        24,
+        24,
+        10,
+        0,
+        0
+      ],
+      "max_ordered_tread_histogram": [
+        0,
+        0,
+        14,
+        10,
+        0,
+        0
+      ],
+      "riser_hit": 24,
+      "mean_farthest_x_m": 0.7322484850883484,
+      "max_farthest_x_m": 0.911702573299408
+    }
+  ],
+  "combined": {
+    "before_training": {
+      "by_tread": [
+        48,
+        48,
+        10,
+        0,
+        0
+      ],
+      "lateral_exits": 48,
+      "falls_before_exit": 0,
+      "completions": 0,
+      "mean_max_x_m": 0.48258771002292633
+    },
+    "after_training": {
+      "by_tread": [
+        48,
+        48,
+        23,
+        1,
+        0
+      ],
+      "lateral_exits": 48,
+      "falls_before_exit": 0,
+      "completions": 0,
+      "mean_max_x_m": 0.7293778359889984
+    }
+  }
+}

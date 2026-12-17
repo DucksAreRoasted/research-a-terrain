@@ -1,0 +1,90 @@
+[
+  {
+    "stage": "before_training",
+    "seed": 181,
+    "episodes": 24,
+    "success": 0,
+    "falls": 24,
+    "riser_hit": 24,
+    "mean_farthest_x_m": 0.38808321952819824,
+    "max_farthest_x_m": 0.41999727487564087
+  },
+  {
+    "round": 20,
+    "wm_loss": 5.675601959228516,
+    "imagined_return": null,
+    "training_episodes": 67,
+    "training_falls": 57,
+    "training_success": 10
+  },
+  {
+    "round": 40,
+    "wm_loss": 4.416788578033447,
+    "imagined_return": 1.4587252140045166,
+    "training_episodes": 100,
+    "training_falls": 86,
+    "training_success": 14
+  },
+  {
+    "round": 60,
+    "wm_loss": 3.411369562149048,
+    "imagined_return": 3.140069007873535,
+    "training_episodes": 141,
+    "training_falls": 121,
+    "training_success": 20
+  },
+  {
+    "round": 80,
+    "wm_loss": 6.813015460968018,
+    "imagined_return": 2.885913133621216,
+    "training_episodes": 155,
+    "training_falls": 133,
+    "training_success": 22
+  },
+  {
+    "round": 100,
+    "wm_loss": 5.375741958618164,
+    "imagined_return": 3.6875648498535156,
+    "training_episodes": 208,
+    "training_falls": 181,
+    "training_success": 27
+  },
+  {
+    "round": 120,
+    "wm_loss": 8.761635780334473,
+    "imagined_return": 2.1550087928771973,
+    "training_episodes": 236,
+    "training_falls": 188,
+    "training_success": 48
+  },
+  {
+    "stage": "after_training",
+    "seed": 181,
+    "episodes": 24,
+    "success": 7,
+    "falls": 17,
+    "riser_hit": 24,
+    "mean_farthest_x_m": 1.3790206909179688,
+    "max_farthest_x_m": 1.765350103378296
+  },
+  {
+    "stage": "after_training",
+    "seed": 2741,
+    "episodes": 24,
+    "success": 9,
+    "falls": 15,
+    "riser_hit": 24,
+    "mean_farthest_x_m": 1.379942774772644,
+    "max_farthest_x_m": 1.7604209184646606
+  },
+  {
+    "stage": "before_training",
+    "seed": 2741,
+    "episodes": 24,
+    "success": 0,
+    "falls": 24,
+    "riser_hit": 24,
+    "mean_farthest_x_m": 0.38340556621551514,
+    "max_farthest_x_m": 0.4207391142845154
+  }
+]
