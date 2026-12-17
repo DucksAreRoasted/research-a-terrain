@@ -18,7 +18,7 @@ def source_hash():
 
 def check(directory):
     config = json.loads((directory / "config.json").read_text())
-    required = dict(training_source_sha256=source_hash(), m9=True, benchmark_only=True, envs=4096, actor_batch=2048, batch=2048,
+    required = dict(training_source_sha256=source_hash(), m9=True, hard_course=True, benchmark_only=True, envs=4096, actor_batch=2048, batch=2048,
                     actor_backend="cuda-graph", wm_backend="cuda-graph", actor_compiler="inductor",
                     support_replay=True, sensor_noise=True, wm_updates=8, amp="none",
                     depth_cache_frames=56, critic_epochs=5, check_graph=True, rounds=80)

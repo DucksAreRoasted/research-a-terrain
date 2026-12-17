@@ -511,7 +511,7 @@ def evaluate(
     for row in rows:
         specs = stage_specs(
             config.get("transfer_stage"), "validation", [row],
-            box_layout=config.get("box_layout", "v1"),
+            box_layout=config.get("box_layout", "v1"), hard_course=config.get("hard_course", False),
         )
         atlas = TerrainCourse(specs, pit_floor=config.get("pit_floor", False))
         e = TerrainG1(
@@ -759,6 +759,8 @@ def parse_training_args(argv=None):
     parser.add_argument("--imag-weight", type=float, default=.1)
     parser.add_argument("--max-kl", type=float, default=.05)
     parser.add_argument("--m9", action="store_true")
+    parser.add_argument("--hard-course", action="store_true",
+                        help="M9 with M6 terrain, staged difficulty and obstacle replay")
     preset = parser.parse_known_args(argv)[0]
     if preset.tgi_cold and not preset.resume:
         parser.set_defaults(from_scratch=True, imag_noise=.2, wm_contact="g1",
@@ -881,6 +883,8 @@ def parse_training_args(argv=None):
             parser.error("Formal C requires --envs >= 4096. For laptop tests use --c-profile laptop.")
     elif args.c_profile is not None:
         parser.error("--c-profile requires --unified-c or a C checkpoint")
+    if args.hard_course and not (args.m9 and args.tgi_cold and not args.flat_only):
+        parser.error("Hard terrain requires M9 with TGI cold and a full course")
     return parser, args, restart
 
 
@@ -1054,7 +1058,7 @@ def main():
         if not (args.tgi_cold and tgi and args.scan_source == "pstm" and args.representation == "H"
                 and args.actor_horizon == 32 and not args.freeze_imagined_depth):
             parser.error("M9 requires D cold, PSTM H and refreshed 32-step imagination")
-        config["m9"] = True
+        config.update(m9=True, hard_course=args.hard_course)
     config["rising_edge"] = args.rising_edge
     config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay)
     config["forward_stride"] = args.forward_stride or config.get("forward_stride", 1)
@@ -1096,17 +1100,19 @@ def main():
         "finish_m": FINISH,
     }
     specs = stage_specs(
-        args.transfer_stage, "train", args.train_rows, args.variants, box_layout=args.box_layout
+        args.transfer_stage, "train", args.train_rows, args.variants, box_layout=args.box_layout,
+        hard_course=args.hard_course,
     )
     if args.tgi_cold:
         run.update(architecture="Random G1 TGI imagination only", actor_history=1,
                    wm_objective="successor", replay_history=HISTORY)
     if args.m9:
-        run.update(architecture="M9 shared support forecast and causal preview", actor_scan=162)
+        run.update(architecture="M9 shared support forecast and causal preview", actor_scan=162,
+                   terrain_profile="m6" if args.hard_course else "random_boxes_v2" if args.box_layout == "v2" else "v1")
     if args.from_scratch:
         from research_a.online.continuous_course import expand_specs
         run["box_center_first"] = (
-            restart["run"].get("box_center_first", False) if restart else args.box_layout == "v2"
+            restart["run"].get("box_center_first", False) if restart else (not args.hard_course and args.box_layout == "v2")
         )
         specs = expand_specs(specs, center_first=run["box_center_first"])
     if args.recovery_starts:
@@ -1350,6 +1356,10 @@ def main():
     if args.sensor_noise:
         generators["imu"] = depth.imu_rng
     wm_updates, actor_updates = 0, 0
+    obstacle_replay = None
+    if args.hard_course:
+        from research_a.online.m6_curriculum import ObstacleReplay
+        obstacle_replay = ObstacleReplay(collector.replay, env)
     progress = {}
     if restart is not None:
         wm_updates, actor_updates = course_restart.resume(
@@ -1409,6 +1419,8 @@ def main():
                 collected = perf_counter()
             losses = []
             sampler = collector.replay
+            if obstacle_replay is not None and env.curriculum.unlocked:
+                sampler = obstacle_replay
             if args.support_replay and iteration >= args.support_from and not env.curriculum.unlocked:
                 from research_a.online.tgi_cold import SupportReplay
                 sampler = SupportReplay(collector.replay)
@@ -1454,7 +1466,7 @@ def main():
                 )
             if args.support_replay:
                 for is_policy, name, size in ((True, "actor", args.actor_batch), (False, "wm", args.batch)):
-                    available = 0 if sampler is collector.replay else len(sampler.pools[is_policy][0])
+                    available = 0 if not hasattr(sampler, "pools") else len(sampler.pools[is_policy][0])
                     row[name + "_support_pool"] = available
                     row[name + "_support_draws"] = min(available, size // 4)
             if staged_camera:
@@ -1529,6 +1541,8 @@ def main():
                 row.update(policy.update(starts, horizon, branch), horizon=horizon)
                 actor_updates += 1
                 row["actor_updates"] = actor_updates
+            if obstacle_replay is not None:
+                row.update(obstacle_replay.metrics())
             if args.profile_phases:
                 torch.cuda.current_stream().synchronize()
                 updated = perf_counter()

@@ -42,10 +42,12 @@ def course_specs(split, rows, variants=1):
                 yield f"{split}_r{row:02d}_c{col:02d}", patch_config(split, row, col)
 
 
-def stage_specs(stage, split, rows, variants=1, *, box_layout="v1"):
+def stage_specs(stage, split, rows, variants=1, *, box_layout="v1", hard_course=False):
     kinds = {"B": ("random_rough", "stairs", "slopes_ridges"), "C": ("stairs", "gaps")}
     for name, cfg in course_specs(split, rows, variants):
-        if stage in kinds:
+        if hard_course:
+            yield name + "_m6", replace(cfg, profile="m6")
+        elif stage in kinds:
             if cfg.kind in kinds[stage]:
                 yield stage + "_" + name, replace(cfg, profile="transfer_" + stage)
         elif stage in (None, "D") and cfg.kind == "random_boxes" and box_layout == "v2":
@@ -55,6 +57,9 @@ def stage_specs(stage, split, rows, variants=1, *, box_layout="v1"):
 
 
 def stage_patch(cfg):
+    if cfg.profile == "m6":
+        from research_a.online.m6_course import terrain
+        return terrain(cfg, cfg.difficulty)
     if cfg.profile.startswith("continuous/"):
         from research_a.online.continuous_course import scaled_patch
         return scaled_patch(cfg)
@@ -345,7 +350,11 @@ class TerrainG1(FlatG1):
                 self.velocity_goal = self.qpos.new_zeros(n, 2)
             else:
                 from research_a.online.continuous_course import ContinuousCurriculum, local_starts, capsule_probes
-                self.curriculum = ContinuousCurriculum(
+                course = ContinuousCurriculum
+                if config.get("hard_course"):
+                    from research_a.online.m6_curriculum import M6Curriculum
+                    course = M6Curriculum
+                self.curriculum = course(
                     atlas, self.device, flat_only=config.get("flat_only", False)
                 )
                 probes = None

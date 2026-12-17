@@ -48,7 +48,8 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
     cfg = cp["config"]
     if specs is None:
         specs = blind_specs() if blind_set else stage_specs(
-            stage, "validation", rows, box_layout=cfg.get("box_layout", "v1")
+            stage, "validation", rows, box_layout=cfg.get("box_layout", "v1"),
+            hard_course=cfg.get("hard_course", False),
         )
     atlas = TerrainCourse(specs, pit_floor=cfg["pit_floor"])
     n = len(atlas.tiles) * repeats
@@ -250,6 +251,8 @@ def main():
     p.add_argument("--stage", choices=["B", "C", "D"])
     p.add_argument("--box-layout", choices=["v1", "v2"], help="Override stage D validation layout")
     p.add_argument("--truth", action="store_true")
+    p.add_argument("--hard-course", action="store_true",
+                   help="Evaluate an existing D or M9 checkpoint on M6 geometry")
     p.add_argument("--stop-exposure-x", type=float, help="Stop new frames after crossing this tile-local x in metres")
     p.add_argument("--actor-key", choices=["ema", "actor"], default="ema")
     p.add_argument("--e6", choices=["history", "fold"])
@@ -270,7 +273,13 @@ def main():
             p.error("Blind manifest mismatch")
         args.seeds, args.repeats, args.steps = locked["seeds"], locked["repeats"], locked["steps"]
     cp = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    if args.hard_course:
+        if args.blind_manifest or args.e6 or args.box_layout or args.stage not in (None, "D"):
+            p.error("Hard evaluation uses its own stage D geometry")
+        cp["config"]["hard_course"] = True
     if args.box_layout:
+        if cp["config"].get("hard_course"):
+            p.error("Hard geometry has its own box layout")
         if args.stage != "D" or args.e6:
             p.error("--box-layout requires stage D and a terrain checkpoint")
         cp["config"]["box_layout"] = args.box_layout
