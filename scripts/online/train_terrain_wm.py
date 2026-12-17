@@ -1149,6 +1149,13 @@ def main():
         training=True,
         seed=args.seed,
     )
+    if args.hard_course and args.benchmark_only:
+        # A cold 80-round probe otherwise measures the flat gait warm-up.
+        from research_a.online.m6_curriculum import HARD
+        env.curriculum.unlocked = True
+        env.curriculum.benchmark_level = HARD
+        env.curriculum.current.fill_(HARD)
+        env.reset()
     print(json.dumps(dict(physics_step_graph=env.sim.step_graph is not None,
                           wm_backend=args.wm_backend, actor_backend=args.actor_backend,
                           actor_compiler=args.actor_compiler, amp=args.amp)), flush=True)
@@ -1625,6 +1632,9 @@ def main():
                 progress = dict(progress, stop="requested_save")
                 print(json.dumps(dict(stop="requested_save", round=iteration)), flush=True)
             stop = args.transfer_stage and progress.get("stop")
+            if args.hard_course and stop == "plateau_review":
+                # Keep the review in evaluation records without truncating a fixed-length run.
+                stop = None
             if (iteration % args.save_every == 0 or iteration == args.rounds or best or stop
                     or (args.tgi_cold and full_milestone(iteration))):
                 saving = perf_counter()

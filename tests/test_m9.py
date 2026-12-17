@@ -140,10 +140,15 @@ def test_launch_and_speed(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(dict(vars(opts), training_source_sha256=source_hash()), default=str))
     for duration in [0.79, 0.80, 0.81]:
         rows = [dict(round=i, actor_updates=i, wm_updates=i*8, time_s=i*duration, horizon=32,
-                     fpm_active=True, overlapping=True) for i in range(40, 81)]
+                     gait_unlocked=True, actor_hard_zone=dict(total=2048, selected=50),
+                     wm_hard_zone=dict(total=16384, selected=400), fpm_active=True, overlapping=True) for i in range(40, 81)]
         (tmp_path / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
         if duration <= 0.80:
             check(tmp_path)
         else:
             with pytest.raises(SystemExit):
                 check(tmp_path)
+    rows[-1]["gait_unlocked"] = False
+    (tmp_path / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    with pytest.raises(ValueError, match="Hard replay"):
+        check(tmp_path)

@@ -28,6 +28,11 @@ def check(directory):
     rows = [json.loads(line) for line in (directory / "metrics.jsonl").read_text().splitlines()][-41:]
     if len(rows) != 41 or rows[-1]["round"] != config["rounds"]:
         raise ValueError("Incomplete benchmark")
+    for name in ("actor_hard_zone", "wm_hard_zone"):
+        if not all(row["gait_unlocked"] and row[name]["total"] > 0 for row in rows[1:]):
+            raise ValueError("Hard replay was not enabled")
+        if not sum(row[name]["selected"] for row in rows[1:]):
+            raise ValueError("No obstacle-zone samples in benchmark")
     times = []
     for prev, cur in zip(rows, rows[1:]):
         dt = cur["time_s"] - prev["time_s"]

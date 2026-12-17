@@ -16,6 +16,13 @@ MAX_LEVEL = LEVELS - 1
 
 
 class M6Curriculum(ContinuousCurriculum):
+    benchmark_level = None
+
+    def record(self, *args):
+        super().record(*args)
+        if self.benchmark_level is not None:
+            self.current.fill_(self.benchmark_level)
+
     def sample(self, n, generator):
         # Separate gates per family. Leave the inherited promotion test unchanged.
         u = torch.rand(n, 6, device=self.current.device, generator=generator)
