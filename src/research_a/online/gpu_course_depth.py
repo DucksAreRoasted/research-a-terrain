@@ -48,17 +48,22 @@ class GpuCourseDepth:
         refresh_imagination=True,
         representation="H",
         m9=False,
+        preview_layout="legacy",
+        m9_version=1,
     ):
         if query_block < 1:
             raise ValueError("Expected a positive predictor block size")
         if representation not in ("H", "HV", "HVA") or (representation != "H" and query_layout != "tgi"):
             raise ValueError("Expected H, HV or HVA on TGI windows")
+        self.preview_layout = preview_layout
+        self.m9_v2 = m9 and m9_version == 2
+        self.forward_stride = forward_stride
         self.preview = None
         if m9:
             if truth_map is not None or query_layout != "tgi" or representation != "H":
                 raise ValueError("M9 needs causal TGI H windows")
             from .m9 import preview_grid
-            self.preview = preview_grid(device)
+            self.preview = preview_grid(device, preview_layout)
         self.representation = representation
         self.refresh_imagination = refresh_imagination
         self.collection_pending = False
@@ -201,8 +206,13 @@ class GpuCourseDepth:
                 yaw_link = rotations @ waist[:, 0]
                 torso = positions + mv(yaw_link, self.waist_offset)
                 torso_r = yaw_link @ waist[:, 1] @ waist[:, 2]
-                foot = positions[:, None] + centers @ rotations[:, :, :2].mT
-                sensor_xy = ((foot - torso[:, None]) @ torso_r)[..., :2]
+                if self.m9_v2:
+                    # Invert horizontal foothold labels in the same yaw frames.
+                    foot_xy = positions[:, None, :2] + centers @ yaw.mT
+                    sensor_xy = (foot_xy - torso[:, None, :2]) @ heading(torso_r)[:, :2, :2]
+                else:
+                    foot = positions[:, None] + centers @ rotations[:, :, :2].mT
+                    sensor_xy = ((foot - torso[:, None]) @ torso_r)[..., :2]
                 cells = ((sensor_xy + self.half_scan) / 0.05).round()[
                     :, :, None
                 ] + self.patch
@@ -224,7 +234,16 @@ class GpuCourseDepth:
                     if self.preview is None:
                         z, source = self.surfaces.read(refs, xy)
                     else:
-                        ahead = torso[:, None, :2] + self.preview @ heading(torso_r)[:, :2, :2].mT
+                        points = self.preview
+                        if self.m9_v2 and self.preview_layout == "stride48":
+                            from .m9 import smooth_grid
+                            points = smooth_grid(points, sensor_xy.detach(), self.forward_stride)
+                        elif self.preview_layout == "stride48":
+                            from .m9 import complementary_grid
+                            points = complementary_grid(points, grid_xy.detach())
+                        ahead = torso[:, None, :2] + points @ heading(torso_r)[:, :2, :2].mT
+                        if details is not None:
+                            details["preview_xy"] = ahead.detach()
                         queries = torch.cat((xy, ahead.detach()), 1)
                         heights_all, sources = self.surfaces.read(refs, queries)
                         z, source = heights_all[:, :98], sources[:, :98]
@@ -232,6 +251,10 @@ class GpuCourseDepth:
                         visible = far.isfinite()
                         relative = (torso[:, 2:3].detach() - far - .5).clamp(-1, 1)
                         preview = torch.cat((relative.masked_fill(~visible, 0.), visible.float()), 1)
+                        if self.m9_v2:
+                            # Fixed templates have zero offsets, including the ablation.
+                            dx = (points[..., 5:20, 0] - self.preview[5:20, 0]) / .27
+                            preview = torch.cat((preview, dx.expand(len(preview), -1)), 1)
                 z = z.detach()
                 torso_z = torso[:, 2:3]
                 if self.scan_grad not in ("height", "both"):

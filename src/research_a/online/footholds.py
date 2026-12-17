@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn.functional import huber_loss
 
-from research_a.models.rollout import mv, unpack
+from research_a.models.rollout import heading, mv, unpack
 from research_a.online.normalization import RunningNorm
 
 
@@ -41,7 +41,7 @@ class FootholdPredictor(nn.Module):
 
 
 @torch.no_grad()
-def future_footholds(contacts, ended, positions, rotations, feet):
+def future_footholds(contacts, ended, positions, rotations, feet, *, horizontal=False):
     """Strictly future foot locations for post-transition states, in root XY."""
     next_foot = torch.zeros_like(feet[0])
     next_valid = torch.zeros_like(contacts[0])
@@ -64,12 +64,15 @@ def future_footholds(contacts, ended, positions, rotations, feet):
         labels[index] = torch.where(contact[..., None], stance_foot, next_foot)
         valid[index] = torch.where(contact, stance_valid, next_valid)
         later_air = ~contact
+    if horizontal:
+        rotations = heading(rotations)
     root = (labels - positions[..., None, :]) @ rotations
     return root[..., :2], valid.all(-1)
 
 
 class OnlineFootholdTrainer:
-    def __init__(self, predictor):
+    def __init__(self, predictor, *, horizontal=False):
+        self.horizontal = horizontal
         self.predictor = predictor.requires_grad_(True)
         self.optimizer = torch.optim.Adam(predictor.parameters(), lr=1e-3)
         self.starts = None
@@ -94,7 +97,7 @@ class OnlineFootholdTrainer:
             ended,
             positions,
             rotations,
-            feet,
+            feet, horizontal=self.horizontal,
         )
         # Use the next row's pre-action observation, which continues this state.
         eligible = valid[:-1] & (data["step"][rows[1:]] > 0)

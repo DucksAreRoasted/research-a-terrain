@@ -129,11 +129,15 @@ class StepActor(ColdActor):
         self.lr_coef = config.get("lr_coef", .1) if self.recipe else 0.
         self.scan_width = {"H": 102, "HV": 200, "HVA": 298}[config.get("representation", "H")]
         self.m9 = config.get("m9", False)
+        self.m9_v2 = self.m9 and config.get("m9_version", 1) == 2
         if self.m9:
             if not (self.fused and self.single_frame and self.tgi_feedback and self.scan_width == 102):
                 raise ValueError("M9 needs a single-frame D actor")
-            from .m9 import CELLS
+            from .m9 import CELLS, EVENTS
             self.scan_width += 2 * CELLS
+            if self.m9_v2:
+                self.scan_width += 15
+                self.support_head = nn.Linear(self.net[-1].in_features, 4 * EVENTS)
             self.preview_gate = nn.Linear(99 + 102, CELLS)
         if self.recipe:
             self.extra_norm = RunningNorm(self.scan_width)
@@ -178,9 +182,12 @@ class StepActor(ColdActor):
             x = self.norm(history, mask, command)
         if self.m9:
             local = torch.cat((x, self.extra_norm(terrain)[:, :102]), 1)
-            height, visible = terrain[:, 102:].chunk(2, dim=1)
+            height, visible = terrain[:, 102:162].chunk(2, dim=1)
             weight = 2 * self.preview_gate(local).sigmoid()
-            return torch.cat((local, weight * visible * height * 4., visible), 1)
+            features = (local, weight * visible * height * 4., visible)
+            if self.m9_v2:
+                features += (terrain[:, 162:] * visible[:, 5:20],)
+            return torch.cat(features, 1)
         if self.recipe and self.adapt is None:
             terrain = self.extra_norm(terrain)
         return torch.cat((x, terrain), 1)

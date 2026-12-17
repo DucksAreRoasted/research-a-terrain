@@ -30,6 +30,7 @@ def holdout_sensor(cp, env, geo, *, truth=False, nominal=False, force_fpm=False,
         replay_capacity=0,
         actor_batch=actor_batch,
         representation=cfg.get("representation", "H"), m9=cfg.get("m9", False),
+        preview_layout=cfg.get("preview_layout", "legacy"), m9_version=cfg.get("m9_version", 1),
         forward_stride=cfg.get("forward_stride", 1),
         query_layout="tgi",
         fpm_online=True,
@@ -113,7 +114,8 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
         if stop_tick is not None and t >= stop_tick:
             stopped[live & updating] = t
             updating.fill_(False)
-        details = {} if record_transition is not None else None
+        window = getattr(audit, "window", None)
+        details = {} if record_transition is not None or window is not None else None
         scan = sensor.observe(raw, env.steps, env.episode, t, details=details, expose=updating if stop_x is not None or stop_tick is not None else None)
         local = scan[:, :102] if actor.m9 else scan
         blind = (local.reshape(n, 2, -1)[..., 2:51] == 2).all((1, 2))
@@ -124,13 +126,16 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
         center = (heights * visible).sum(-1, keepdim=True) / visible.sum(-1, keepdim=True).clamp_min(1)
         heights.copy_(torch.where(visible, center, heights))
         if actor.m9:
-            ahead, valid = scan[:, 102:].chunk(2, 1)
+            ahead, valid = scan[:, 102:162].chunk(2, 1)
             average = (ahead * valid).sum(1, keepdim=True) / valid.sum(1, keepdim=True).clamp_min(1)
-            flat = torch.cat((flat.flatten(1), average * valid, valid), 1)
+            flat = torch.cat((flat.flatten(1), average * valid, valid, scan[:, 162:]), 1)
         if scan_transform is not None:
             if flatten_heights:
                 raise ValueError("Choose a single scan intervention")
             scan = scan_transform(scan)
+        if window is not None:
+            scan = window.apply(t, scan, details, raw, history[:, -1], cmd,
+                                raw[:, 0] - env.origins[:, 0], live)
         factual = actor.mean(history, mask, cmd, scan)
         counter = actor.mean(history, mask, cmd, flat.flatten(1))
         local_x = raw[:, 0] - env.origins[:, 0]
@@ -185,6 +190,8 @@ def evaluate(cp, rows, repeats, seed, steps, *, blind_set=False, nominal=False, 
         bearing = loaded & ~previous_loaded & (x > 1.85)[:, None]
         previous_loaded = loaded
         sole = geo.support_fraction(following)
+        if window is not None:
+            window.record(sole, touching_edge, force)
         feet = geo.feet(following)[0]
         if audit is not None:
             audit.after_step(t, feet - env.origins[:, None], bearing & live[:, None])

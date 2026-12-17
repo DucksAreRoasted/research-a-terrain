@@ -74,8 +74,8 @@ def frame(state, default, target):
     return torch.cat((-r[:, 2, :], mv(r.mT, v), w, q - default, dq, target), 1)
 
 
-def flat_returns(rewards, survival, values, events=None, *, event_delay=0):
-    """Delay only the actor bootstrap. The horizon still caps the continuation."""
+def flat_returns(rewards, survival, values, events=None, *, event_delay=0, truncate_td=False):
+    """Bootstrap after the event delay. Legacy policies keep full TD targets."""
     if event_delay < 0:
         raise ValueError("Negative event delay")
     g = values[-1]
@@ -87,9 +87,10 @@ def flat_returns(rewards, survival, values, events=None, *, event_delay=0):
         returns.append(g)
     lam = values[-1].detach()
     targets = []
-    for r, alive, v in zip(
-        reversed(rewards), reversed(survival), reversed(values[1:]), strict=True
-    ):
+    for t in reversed(range(len(rewards))):
+        r, alive, v = rewards[t], survival[t], values[t + 1]
+        if truncate_td and events is not None and t >= event_delay:
+            lam = torch.where(events[t - event_delay], v.detach(), lam)
         lam = r.detach() + 0.99 * alive.detach() * (0.05 * v.detach() + 0.95 * lam)
         targets.append(lam)
     return returns[-1], torch.stack(targets[::-1])

@@ -79,11 +79,13 @@ def test_six_terrains():
     tick = torch.zeros(n, dtype=torch.long, device="cuda")
     cmd = raw.new_zeros(n, 3)
     scans = []
-    for enabled in [False, True]:
+    for enabled, layout in [(False, "legacy"), (True, "legacy"), (True, "reach32")]:
         sensor = GpuCourseDepth(atlas, n, torch.device("cuda:0"), replay_capacity=0,
-                                query_layout="tgi", fpm_online=True, mark_unknown=True, m9=enabled)
+                                query_layout="tgi", fpm_online=True, mark_unknown=True, m9=enabled, preview_layout=layout)
         scans.append(sensor.observe(raw, tick, tick, 0, command=cmd))
     torch.testing.assert_close(scans[0], scans[1][:, :102], rtol=0, atol=0)
+    torch.testing.assert_close(scans[2][:, :102], scans[1][:, :102], rtol=0, atol=0)
+    assert scans[2].shape == (6, 162) and scans[2].isfinite().all()
     assert scans[1].shape == (6, 162)
     assert scans[1].isfinite().all()
     assert (scans[1][:, 132:].sum(1) > 0).all()
@@ -121,7 +123,8 @@ def test_graph_refreshes_forecasts():
         torch.testing.assert_close(grad, torch.autograd.grad(reference, a.preview_gate.weight)[0])
 
 
-def test_launch_and_speed(tmp_path):
+@pytest.mark.parametrize("horizon,profile", [(32,"reach32"),(48,"stride48")])
+def test_launch_and_speed(tmp_path,horizon,profile):
     import json
     import os
     import subprocess
@@ -131,24 +134,64 @@ def test_launch_and_speed(tmp_path):
     stub = tmp_path / "python"
     stub.write_text('#!/bin/bash\nif [[ "$1" == -u ]]; then printf "%s\\n" "$@"; fi\n')
     stub.chmod(0o755)
-    for mode in ["train", "bench"]:
+    for mode in (["train48", "bench48"] if horizon==48 else ["train","bench"]):
         cmd = ["bash", "scripts/online/run_m9.sh", mode, "out", "bench"]
         output = subprocess.check_output(cmd, text=True, env=dict(os.environ, PATH=f"{tmp_path}:/usr/bin:/bin"))
         _, opts, _ = parse_training_args(output.splitlines()[2:])
         assert opts.m9 and opts.from_scratch and not opts.resume
-        assert opts.rounds == (80 if mode == "bench" else 8500)
+        assert opts.save_every == 1500 and opts.m9_version == 2
+        assert opts.preview_layout == ("stride48" if mode.endswith("48") else "reach32")
+        assert (opts.actor_horizon, opts.actor_batch) == ((48, 1280) if mode.endswith("48") else (32, 2048))
+        assert opts.rounds == (80 if mode.startswith("bench") else 8500)
     (tmp_path / "config.json").write_text(json.dumps(dict(vars(opts), training_source_sha256=source_hash()), default=str))
+    with pytest.raises(ValueError, match="preview_layout"):
+        check(tmp_path,"reach32" if horizon==48 else "stride48")
     for duration in [0.79, 0.80, 0.81]:
-        rows = [dict(round=i, actor_updates=i, wm_updates=i*8, time_s=i*duration, horizon=32,
-                     gait_unlocked=True, actor_hard_zone=dict(total=2048, selected=50),
+        rows = [dict(round=i, actor_updates=i, wm_updates=i*8, time_s=i*duration, horizon=horizon,
+                     gait_unlocked=True, checked_online_fpm=True, actor_hard_zone=dict(total=2048, selected=50),
                      wm_hard_zone=dict(total=16384, selected=400), fpm_active=True, overlapping=True) for i in range(40, 81)]
         (tmp_path / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
         if duration <= 0.80:
-            check(tmp_path)
+            check(tmp_path,profile)
         else:
             with pytest.raises(SystemExit):
-                check(tmp_path)
+                check(tmp_path,profile)
     rows[-1]["gait_unlocked"] = False
     (tmp_path / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
     with pytest.raises(ValueError, match="Hard replay"):
-        check(tmp_path)
+        check(tmp_path,profile)
+
+
+def test_preview_horizon_layout():
+    from audit_m9_preview import flatten_far
+    from research_a.online.m9 import preview_grid
+
+    old = preview_grid("cpu")
+    expected = torch.cartesian_prod(torch.linspace(.35, 1.35, 6), torch.linspace(-.32, .32, 5))
+    assert torch.equal(old, expected)
+    new = preview_grid("cpu", "reach32").view(6, 5, 2)
+    torch.testing.assert_close(new[:, 0, 0], torch.tensor([.15, .25, .35, .55, .85, 1.35]))
+    torch.testing.assert_close(new[:, :, 1], -new[:, :, 1].flip(1))
+    scan = torch.ones(2, 162)
+    scan[:, 102:132] = torch.arange(30)
+    flat = flatten_far(scan, first=4)
+    assert torch.equal(flat[:, :122], scan[:, :122])
+    assert (flat[:, 122:132] == 24.5).all()
+    assert torch.equal(flat[:, 132:], scan[:, 132:])
+    with pytest.raises(ValueError):
+        preview_grid("cpu", "unknown")
+
+
+def test_stride48_complementary_coordinates():
+    from research_a.online.m9 import complementary_grid, preview_grid
+    grid = preview_grid("cpu", "stride48")
+    axis = torch.arange(-3, 4)
+    patch = torch.cartesian_prod(axis * .10, axis * .05)
+    centers = torch.tensor([[[.25, .13], [.04, -.13]]])
+    fpm = centers[:, :, None] + patch
+    out = complementary_grid(grid, fpm).view(1, 6, 5, 2)
+    assert (out[:, 1:, :, 0] > out[:, :-1, :, 0]).all()
+    assert out[0, 2, 3, 0] > .55
+    reflected = fpm.view(1, 2, 7, 7, 2).flip((1, 3)) * torch.tensor([1., -1.])
+    other = complementary_grid(grid, reflected.reshape_as(fpm)).view_as(out)
+    torch.testing.assert_close(other, out.flip(2) * torch.tensor([1., -1.]))

@@ -45,15 +45,15 @@ def research_weights(snapshot):
     return {**{k: snapshot[k] for k in keys}, "weights_only": True}
 
 
-def save_round(directory, snapshot, *, best=False, tiered=False, final=False):
+def save_round(directory, snapshot, *, best=False, tiered=False, final=False, interval=None):
     directory = Path(directory)
     step = snapshot["round"]
-    numbered = not tiered or final or full_milestone(step)
+    numbered = not tiered or final or (step % interval == 0 if interval else full_milestone(step))
     # Keep the latest resumable even between milestones. Only numbered full
     # snapshots should be picked up by the external models_*.pt archiver.
     target = directory / (f"models_{step}.pt" if numbered else "latest.pt")
     tmp = directory / ".checkpoint.tmp"
-    if tiered:
+    if tiered and (interval is None or numbered):
         torch.save(research_weights(snapshot), tmp)
         tmp.replace(directory / f"weights_{step}.pt")
     torch.save(snapshot, tmp)

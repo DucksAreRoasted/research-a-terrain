@@ -23,7 +23,7 @@ from research_a.online.dynamics import dynamics_step, new_model, training_losses
 from research_a.online.footholds import OnlineFootholdTrainer
 from research_a.online.gpu_course_depth import FixedImaginedDepth, GpuCourseDepth, GpuImaginedDepth
 from research_a.online.low_step import StepActor
-from research_a.online.m9 import forecast_loss, mirror_preview, support_examples
+from research_a.online.m9 import LAYOUTS, forecast_loss, mirror_preview, rollout_command, support_examples
 from research_a.online.start_sampling import assign_imagination_command, sample_starts
 from research_a.online.wm_terrain import WIDTH, fit_terrain, load_world
 from research_a.online.normalization import RunningNorm
@@ -91,9 +91,34 @@ def observation(actor, geo, state, history, mask, terrain=None):
     return command, terrain, features
 
 
-def likelihood_ratio(log_probs, labels, values, survival):
+def trusted_prefix(events, delay):
+    """Include the event and delay ticks, exclude all subsequent transitions."""
+    hits = torch.stack(events)
+    seen = hits.int().cumsum(0)
+    return torch.nn.functional.pad(seen[:len(events)-delay-1] == 0,
+                                   (0, 0, delay+1, 0), value=True)
+
+
+def trusted_indices(valid):
+    # Keep fixed shapes for graph replay. Replace only invalid mirror/critic
+    # samples, uniformly over all trusted transitions, without CPU sync.
+    keep = valid.flatten()
+    ends = keep.long().cumsum(0)
+    draw = (torch.rand(len(keep), device=keep.device) * ends[-1]).long()
+    substitute = torch.searchsorted(ends, draw, right=True)
+    return torch.where(keep, torch.arange(len(keep), device=keep.device), substitute)
+
+
+def likelihood_ratio(log_probs, labels, values, survival, valid=None):
     advantage = labels - torch.stack(values[:-1]).detach()
-    advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-6)
+    if valid is None:
+        advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-6)
+    else:
+        n = valid.sum()
+        mean = advantage.masked_fill(~valid, 0.).sum() / n.clamp_min(1)
+        centered = (advantage - mean).masked_fill(~valid, 0.)
+        std = (centered.square().sum() / (n - 1).clamp_min(1)).sqrt()
+        advantage = centered / (std + 1e-6)
     alive = torch.stack(survival).detach().cumprod(0)
     weights = torch.cat((torch.ones_like(alive[:1]), alive[:-1]))
     return (weights * torch.stack(log_probs) * advantage).mean()
@@ -176,7 +201,10 @@ def imagined_loss(
     value_contact = before
     before_event = torch.ones_like(before[:, 0], dtype=torch.bool)
     gpu_depth = isinstance(depth, (GpuImaginedDepth, FixedImaginedDepth))
-    for _ in range(horizon):
+    guarded = getattr(actor, "m9_v2", False)
+    for tick in range(horizon):
+        if guarded and tick:
+            command = rollout_command(geo.command(state), batch["imagination_command"], batch["m9_explore"])
         terrain = None
         if gpu_depth:
             terrain = depth(state, command, before_event=before_event)
@@ -220,6 +248,8 @@ def imagined_loss(
         if age is not None:
             age = torch.where(before >= .5, age + 1, 0)
 
+    if guarded:
+        command = rollout_command(geo.command(state), batch["imagination_command"], batch["m9_explore"])
     if actor.tgi_feedback:
         final_features = geo.reward.critic_features(state, value_contact, geo.command(state) if command is None else command)
     else:
@@ -229,7 +259,9 @@ def imagined_loss(
             terrain = depth(state) if depth is not None else None
         final_features = observation(actor, geo, state, history, mask, terrain)[2]
     values.append(critic(final_features).squeeze(-1))
-    total, labels = flat_returns(rewards, alive, values, events, event_delay=geo.reward.touchdown_delay)
+    delay = geo.reward.touchdown_delay
+    total, labels = flat_returns(rewards, alive, values, events, event_delay=delay, truncate_td=guarded)
+    valid = trusted_prefix(events, delay) if guarded else None
     if getattr(actor, "gated", False):
         # The physical minibatch already carries the mirror constraint.
         loss = -total.mean()
@@ -238,6 +270,9 @@ def imagined_loss(
         return loss, None, None, torch.stack(events).float().mean()
     h, mask, cmd, terrain = [torch.cat(xs) for xs in zip(*symmetry, strict=True)]
     ids = torch.randint(len(h), (min(len(h), 4096),), device=h.device)
+    if guarded:
+        trusted = trusted_indices(valid)
+        ids = trusted[ids]
     h, mask, cmd, terrain = h[ids], mask[ids], cmd[ids], terrain[ids]
     if actor.tgi_feedback:
         local = terrain[:, :102] if actor.m9 else terrain
@@ -253,12 +288,20 @@ def imagined_loss(
     mirrored = actor.mean(mirror.observations(h), mask, cmd * mirror.command, flipped)
     loss = -total.mean() + 2.0 * (mirrored - mirror.action(original)).square().mean()
     if actor.lr_coef:
-        loss = loss - actor.lr_coef * likelihood_ratio(log_probs, labels, values, alive)
+        loss = loss - actor.lr_coef * likelihood_ratio(log_probs, labels, values, alive, valid)
     if actor.m9:
         loss = loss + .1 * forecast_loss(actor, batch)
     if actor.recipe:
         recorded.append(final_features.detach())
-    return loss, torch.stack(recorded).flatten(0, 1), labels.flatten(), torch.stack(events).float().mean()
+    features = torch.stack(recorded).flatten(0, 1)
+    labels = labels.flatten()
+    if guarded:
+        # The extra B rows update Critic running statistics only. Use each
+        # branch's bootstrap state, never the end of its untrusted tail.
+        boundary = valid.long().sum(0) * valid.shape[1] + torch.arange(valid.shape[1], device=valid.device)
+        features = torch.cat((features[trusted], features[boundary]), 0)
+        labels = labels[trusted]
+    return loss, features, labels, torch.stack(events).float().mean()
 
 
 class CourseActorGraph:
@@ -272,7 +315,7 @@ class CourseActorGraph:
         self.batch = {
             key: torch.empty_like(batch[key])
             for key in ("state", "previous", "history", "history_mask", "contact", "command", "imagination_command",
-                        "m9_scan", "m9_target", "m9_mask") if key in batch
+                        "m9_scan", "m9_target", "m9_mask", "m9_explore") if key in batch
         }
         self.prefix = {
             key: torch.empty_like(getattr(depth, key))
@@ -361,6 +404,7 @@ class Imagination:
         self.critic_epochs = args.critic_epochs
         self.critic_graph = None
         self.check_graph = getattr(args, "check_graph", False)
+        self.checked_online_fpm = False
         self.actor_backend = args.actor_backend
         compiler = getattr(args, "actor_compiler", "inductor")
         # Match eager CUDA RNG for IMU noise and preserve autocast rounding.
@@ -436,6 +480,7 @@ class Imagination:
                     torch.testing.assert_close(loss, ref[0], atol=1e-4, rtol=1e-4)
                     if not relative < .001:
                         raise RuntimeError("Captured actor gradient differs from eager reference")
+                    self.checked_online_fpm = self.actor.m9 and bool(depth.sensor.fpm_active)
                     self.check_graph = False
             if not torch.isfinite(loss):
                 raise FloatingPointError("Nonfinite course imagination")
@@ -525,6 +570,8 @@ def evaluate(
                 sensor = GpuCourseDepth(
                     atlas, e.num_envs, e.device, replay_capacity=0,
                     representation=config.get("representation", "H"), m9=config.get("m9", False),
+                    preview_layout=config.get("preview_layout", "legacy"),
+                    m9_version=config.get("m9_version", 1),
                     forward_stride=config.get("forward_stride", 1),
                     query_layout=query_layout, fpm_weights=fpm_weights,
                     command=geo.command, fpm_online=fpm_online,
@@ -759,6 +806,7 @@ def parse_training_args(argv=None):
     parser.add_argument("--imag-weight", type=float, default=.1)
     parser.add_argument("--max-kl", type=float, default=.05)
     parser.add_argument("--m9", action="store_true")
+    parser.add_argument("--preview-layout", choices=LAYOUTS)
     parser.add_argument("--hard-course", action="store_true",
                         help="M9 with M6 terrain, staged difficulty and obstacle replay")
     preset = parser.parse_known_args(argv)[0]
@@ -844,6 +892,17 @@ def parse_training_args(argv=None):
                 continue
             if key not in ("checkpoint", "output", "rounds", "resume") and key in restart["run"]:
                 setattr(args, key, restart["run"][key])
+    if args.m9 and not args.resume:
+        args.m9_version = 2
+    if args.preview_layout is not None and not args.m9:
+        parser.error("--preview-layout requires --m9")
+    if args.m9:
+        if args.resume:
+            args.preview_layout = restart["config"].get("preview_layout", "legacy")
+            if preset.preview_layout not in (None, args.preview_layout):
+                parser.error("Cannot change M9 preview coordinates on resume")
+        else:
+            args.preview_layout = args.preview_layout or ("stride48" if args.actor_horizon == 48 else "reach32")
     args.actor_compiler = args.actor_compiler or "inductor"
     new_cold = args.tgi_cold and not args.resume
     if args.margin_weight is None:
@@ -956,10 +1015,10 @@ def main():
         args.actor_observation != "pstm" or args.pstm_backend != "gpu"
     ):
         parser.error("Actor CUDA Graph requires GPU PSTM")
-    if not 8 <= args.actor_horizon <= 32 or (
+    if not (8 <= args.actor_horizon <= 32 or (args.m9 and args.actor_horizon == 48)) or (
         not (continuous and args.physical_ppo) and args.wm_warmup >= args.rounds
     ):
-        parser.error("Use an imagination horizon of 8–32 and leave rounds after warmup")
+        parser.error("Use an imagination horizon of 8–32 (M9 also supports 48) and leave rounds after warmup")
     if (
         min(
             args.envs,
@@ -1056,9 +1115,12 @@ def main():
     config["representation"] = args.representation
     if args.m9:
         if not (args.tgi_cold and tgi and args.scan_source == "pstm" and args.representation == "H"
-                and args.actor_horizon == 32 and not args.freeze_imagined_depth):
-            parser.error("M9 requires D cold, PSTM H and refreshed 32-step imagination")
-        config.update(m9=True, hard_course=args.hard_course)
+                and args.actor_horizon in (32, 48) and not args.freeze_imagined_depth):
+            parser.error("M9 requires D cold, PSTM H and refreshed 32/48-step imagination")
+        version = restart["config"].get("m9_version", 1) if restart else args.m9_version
+        if version not in (1, 2):
+            parser.error("Unsupported M9 checkpoint version")
+        config.update(m9=True, m9_version=version, hard_course=args.hard_course, preview_layout=args.preview_layout)
     config["rising_edge"] = args.rising_edge
     config.update(margin_weight=args.margin_weight, touchdown_delay=args.touchdown_delay)
     config["forward_stride"] = args.forward_stride or config.get("forward_stride", 1)
@@ -1107,7 +1169,7 @@ def main():
         run.update(architecture="Random G1 TGI imagination only", actor_history=1,
                    wm_objective="successor", replay_history=HISTORY)
     if args.m9:
-        run.update(architecture="M9 shared support forecast and causal preview", actor_scan=162,
+        run.update(architecture="M9 shared support forecast and causal preview", actor_scan=177 if version == 2 else 162, m9_version=version,
                    terrain_profile="m6" if args.hard_course else "random_boxes_v2" if args.box_layout == "v2" else "v1")
     if args.from_scratch:
         from research_a.online.continuous_course import expand_specs
@@ -1257,8 +1319,8 @@ def main():
                 cache_frames=args.depth_cache_frames,
                 query_block=args.fpm_query_block,
                 refresh_imagination=not args.freeze_imagined_depth,
-                representation=args.representation, m9=args.m9,
-                scan_grad=args.scan_grad,
+                representation=args.representation, m9=args.m9, preview_layout=args.preview_layout,
+                m9_version=config.get("m9_version", 1), scan_grad=args.scan_grad,
                 horizon=args.actor_horizon, query_layout=args.query_layout, fpm_weights=fpm_weights, command=geo.command,
                 fpm_online=args.fpm_online,
                 truth_map=geo.reward if tgi and args.scan_source == "truth" else None,
@@ -1288,7 +1350,7 @@ def main():
             backend=args.landing_backend,
         )
     rng = torch.Generator(device=env.device).manual_seed(args.seed + 2)
-    fpm_trainer = OnlineFootholdTrainer(depth.predictor) if args.fpm_online else None
+    fpm_trainer = OnlineFootholdTrainer(depth.predictor, horizontal=config.get("m9_version") == 2) if args.fpm_online else None
     fpm_offset = checkpoint["fpm_round"] if source_online and not args.fpm_weights else 0
     if fpm_trainer and source_online and not args.fpm_weights:
         fpm_trainer.optimizer.load_state_dict(checkpoint["fpm_optimizer"])
@@ -1395,6 +1457,9 @@ def main():
             if fpm_trainer:
                 fpm_round = fpm_offset + iteration
                 fpm_active = env.curriculum.fpm_ready if args.unified_c else fpm_round > args.fpm_bootstrap
+                if args.m9 and args.check_graph and fpm_round == args.fpm_bootstrap + 1:
+                    # The first graph check used nominal FPM coordinates.
+                    policy.check_graph = True
                 depth.fpm_active.fill_(fpm_active)
                 depth.fpm_version = fpm_round - 1 if fpm_active else -1
             step_count = args.steps or (2 + (iteration % 2 == 0))
@@ -1546,6 +1611,9 @@ def main():
                 if args.m9:
                     starts.update(support_examples(collector.replay, starts))
                 row.update(policy.update(starts, horizon, branch), horizon=horizon)
+                if args.m9:
+                    row["checked_online_fpm"] = policy.checked_online_fpm
+                    row["support_positive_counts"] = starts["m9_mask"][:, :, 1].sum(0).tolist()
                 actor_updates += 1
                 row["actor_updates"] = actor_updates
             if obstacle_replay is not None:
@@ -1636,7 +1704,7 @@ def main():
                 # Keep the review in evaluation records without truncating a fixed-length run.
                 stop = None
             if (iteration % args.save_every == 0 or iteration == args.rounds or best or stop
-                    or (args.tgi_cold and full_milestone(iteration))):
+                    or (args.tgi_cold and not args.m9 and full_milestone(iteration))):
                 saving = perf_counter()
                 if env.continuous:
                     (args.output / f"curriculum_{iteration}.json").write_text(
@@ -1666,6 +1734,7 @@ def main():
                         critic_optimizer=policy.critic_opt.state_dict(),
                         ppo_optimizer=ppo.optimizer.state_dict() if ppo else None,
                     ), best=best, tiered=args.tgi_cold, final=iteration == args.rounds or bool(stop),
+                    interval=args.save_every if args.m9 else None,
                 )
                 started += perf_counter()-saving
             if stop:
